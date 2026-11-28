@@ -29,7 +29,7 @@ if (P.wiz) window.WIZ_global_data = P.wiz;
 globalThis.document = {
   title: P.title || "",
   body: { innerText: P.text || "" },
-  documentElement: { lang: "en" },
+  documentElement: { lang: "en", getAttribute: k => (P.htmlAttrs && Object.prototype.hasOwnProperty.call(P.htmlAttrs, k) ? P.htmlAttrs[k] : null) },
   querySelector: sel => (P.selectors || []).some(s => sel.split(",").map(x => x.trim()).includes(s)) ? {} : null,
 };
 globalThis.fetch = async () => ({ status: P.status || 200, ok: (P.status || 200) < 400, url: P.fetchURL || P.url,

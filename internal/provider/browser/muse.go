@@ -26,7 +26,8 @@ import (
 //     read, or whose id another row also resolves to, is left out of the list, not guessed.
 //   - A thread that no longer exists redirects to muse.ai/ and shows the main chat, so every read and send checks
 //     the page is on its thread (URL and highlighted row) and answers NOT_FOUND otherwise.
-// A signed-out visitor gets a landing page with no chat log.
+// A signed-out visitor gets a landing page marked with data-hatch-initial-trace-policy="hatch.login" and
+// [data-testid="native-auth-access-pane"] (or an auth URL path), with no signed-in chat surface.
 
 type museSite struct{}
 
@@ -93,23 +94,56 @@ const __museOn = (thread) => {
 };
 `
 
-const museSignedInJS = `!!document.querySelector('[role="log"][data-hatch-chat-column]')`
+// museChatLogJS is true once the chat column is mounted in the DOM.
+const museChatLogJS = `!!document.querySelector('[role="log"][data-hatch-chat-column]')`
 
-// museSignedOutJS is the error a page without the chat log answers (in page, with challengeJS): "human check" when
-// Cloudflare's "Verify you are human" stands in front of Muse, "auth" otherwise (a signed-out landing page). Both
-// reach the owner through the shared codes (dotsError), as Dots and Gemini do.
-const museSignedOutJS = `(__challenged() ? "human check" : "auth")`
+// museSignedInSel matches any DOM marker unique to a signed-in Muse session (chat log, thread row, or composer).
+const museSignedInSel = `[role="log"][data-hatch-chat-column], [data-testid="hatch-thread-row"], ` + museComposerSel
+
+// museSignedInJS is true when any signed-in Muse app surface is present.
+const museSignedInJS = `!!document.querySelector('` + museSignedInSel + `')`
+
+// museAuthJS defines in-page helpers (with challengeJS):
+//   - __museSignedIn(): true when any signed-in Muse surface (chat log, thread row, or composer) is present.
+//   - __museSignedOut(): true only on positive signed-out markers (auth URL path, hatch.login trace policy, or
+//     native-auth-access-pane), never when __museSignedIn() is true.
+//   - __museError(): "human check" behind Cloudflare's interstitial, "auth" only on a positive signed-out page, and
+//     "not ready" otherwise (slow SPA hydration, blank page, temporary 5xx/gateway error, or missing chat column).
+const museAuthJS = `
+const __museSignedIn = () => ` + museSignedInJS + `;
+const __museSignedOut = () => {
+  if (__museSignedIn()) return false;
+  const path = String((location && location.pathname) || "");
+  if (/(?:^|\/)(login|signin|auth)(?:\/|$)/i.test(path)) return true;
+  const root = document.documentElement;
+  if (root && typeof root.getAttribute === "function" && root.getAttribute("data-hatch-initial-trace-policy") === "hatch.login") return true;
+  return !!document.querySelector('[data-testid="native-auth-access-pane"]');
+};
+const __museError = () => {
+  if (__museSignedIn()) return "not ready";
+  if (__challenged()) return "human check";
+  if (__museSignedOut()) return "auth";
+  return "not ready";
+};
+`
+
+// museSignedOutJS is the in-page error expression (with challengeJS and museAuthJS) returned when the expected
+// signed-in DOM is absent: "human check" behind Cloudflare's interstitial, "auth" only on a positive signed-out
+// page, and "not ready" otherwise (mapped to a retryable UPSTREAM_ERROR via dotsError).
+const museSignedOutJS = `__museError()`
 
 // museReadyJS tells the chat has drawn its rows (an empty chat never does: the wait then times out).
 const museReadyJS = `!!document.querySelector('[role="log"][data-hatch-chat-column] [data-message-item]')`
 
-// museWaitJS is node-side: it waits (at most ms) for the page to show ARGS.thread with its rows drawn, and is true
-// when it did.
+// museWaitJS is node-side: it waits (at most ms) for the page to show ARGS.thread with its rows drawn, or exits
+// early once a Cloudflare challenge or positive signed-out state is detected.
 func museWaitJS(ms int) string {
 	return fmt.Sprintf(`await page.waitForFunction((ARGS) => {
 %s
-  return __museOn(ARGS.thread) && %s;
-}, ARGS, { timeout: %d }).then(() => true).catch(() => false)`, museThreadJS, museReadyJS, ms)
+%s
+%s
+  return (__museOn(ARGS.thread) && %s) || (!__museSignedIn() && (__challenged() || __museSignedOut()));
+}, ARGS, { timeout: %d }).catch(() => {})`, challengeJS, museAuthJS, museThreadJS, museReadyJS, ms)
 }
 
 // museThread is the thread a session reads ("" for the main chat) and the URL it is at. A session that is neither
@@ -128,19 +162,27 @@ func museThread(a *Adapter, session provider.SessionRef) (thread, url string, er
 
 func (museSite) verify(ctx context.Context, a *Adapter, credential string) (provider.RemoteAccount, error) {
 	script := siteScript(a.site.AppURL, "", nil, fmt.Sprintf(`
-await page.waitForFunction(() => %s, undefined, { timeout: 15000 }).catch(() => {});
-const signedIn = await page.evaluate(() => %s);
-const challenged = signedIn ? false : await page.evaluate(() => {
+await page.waitForFunction(() => {
 %s
-  return __challenged();
+%s
+  return __museSignedIn() || __challenged() || __museSignedOut();
+}, undefined, { timeout: 20000 }).catch(() => {});
+const { signedIn, challenged, signedOut } = await page.evaluate(() => {
+%s
+%s
+  const signedIn = __museSignedIn();
+  const challenged = signedIn ? false : __challenged();
+  const signedOut = signedIn || challenged ? false : __museSignedOut();
+  return { signedIn, challenged, signedOut };
 });
-// The title becomes "Chat — <agent name>" once the chat is drawn.
+// The title becomes "Chat — <agent name>" once the chat is drawn (or stays "Muse").
 if (signedIn) await page.waitForFunction(() => document.title.includes("—"), undefined, { timeout: 3000 }).catch(() => {});
-return { signedIn, title: await page.title(), challenged };
-`, museReadyJS, museSignedInJS, challengeJS))
+return { signedIn, title: await page.title(), challenged, signedOut };
+`, challengeJS, museAuthJS, challengeJS, museAuthJS))
 	var r struct {
 		SignedIn   bool   `json:"signedIn"`
 		Challenged bool   `json:"challenged"`
+		SignedOut  bool   `json:"signedOut"`
 		Title      string `json:"title"`
 	}
 	if err := a.run(ctx, credential, script, &r); err != nil {
@@ -150,7 +192,10 @@ return { signedIn, title: await page.title(), challenged };
 		if r.Challenged {
 			return provider.RemoteAccount{}, dotsError("human check")
 		}
-		return provider.RemoteAccount{}, &provider.Error{Code: provider.CodeAuthFailed}
+		if r.SignedOut {
+			return provider.RemoteAccount{}, &provider.Error{Code: provider.CodeAuthFailed}
+		}
+		return provider.RemoteAccount{}, &provider.Error{Code: provider.CodeUpstreamError, Retryable: true}
 	}
 	cred, _ := ParseCredential(credential)
 	// The signed-in title is "Chat — <agent name>": the agent is the account's alias.
@@ -162,12 +207,22 @@ return { signedIn, title: await page.title(), challenged };
 // their session) and the side chats the panel lists, read from one page load without clicking any row.
 func (museSite) listSessions(ctx context.Context, a *Adapter, credential string) ([]provider.RemoteSession, error) {
 	script := siteScript(a.site.AppURL, "", map[string]any{"max": museMaxThreads}, fmt.Sprintf(`
-await page.waitForFunction(() => %s && !!document.querySelector('[data-testid="hatch-thread-row"]'), undefined, { timeout: 15000 }).catch(() => {});
+await page.waitForFunction(() => {
+%s
+%s
+  return __museSignedIn() || __challenged() || __museSignedOut();
+}, undefined, { timeout: 20000 }).catch(() => {});
+await page.waitForFunction(() => {
+%s
+%s
+  return !!document.querySelector('[data-testid="hatch-thread-row"]') || !__museSignedIn();
+}, undefined, { timeout: 3000 }).catch(() => {});
 return await page.evaluate((ARGS) => {
 %s
 %s
 %s
-  if (!(%s)) return { error: %s };
+%s
+  if (!__museSignedIn()) return { error: %s };
   // An id that more than one row resolves to is not any one row's: every row with it is left out.
   const rows = [...document.querySelectorAll('[data-testid="hatch-thread-row"]')].map(row => ({ row, t: __museRowThread(row) }));
   const count = new Map();
@@ -189,7 +244,7 @@ return await page.evaluate((ARGS) => {
   }
   return { threads };
 }, ARGS);
-`, museSignedInJS, sitePrelude, challengeJS, museThreadJS, museSignedInJS, museSignedOutJS))
+`, challengeJS, museAuthJS, challengeJS, museAuthJS, sitePrelude, challengeJS, museAuthJS, museThreadJS, museSignedOutJS))
 	var r struct {
 		Error   string `json:"error"`
 		Threads []struct {
@@ -255,11 +310,12 @@ return await page.evaluate((ARGS) => {
 %s
 %s
 %s
+%s
   if (!(%s)) return { error: %s };
   if (!__museOn(ARGS.thread)) return { error: "no thread" };
   return { messages: __fit(__museMessages(ARGS.limit), 40000) };
 }, ARGS);
-`, museWaitJS(15000), sitePrelude, challengeJS, museMessagesJS, museThreadJS, museSignedInJS, museSignedOutJS))
+`, museWaitJS(20000), sitePrelude, challengeJS, museAuthJS, museMessagesJS, museThreadJS, museChatLogJS, museSignedOutJS))
 	var r struct {
 		Error    string        `json:"error"`
 		Messages []siteMessage `json:"messages"`
@@ -287,14 +343,16 @@ const __read = () => page.evaluate((ARGS) => {
 %s
 %s
 %s
+%s
   if (!(%s)) return { error: %s };
   if (!__museOn(ARGS.thread)) return { error: "no thread" };
-  return { messages: __museMessages(30) };
+  return { messages: __museMessages(30), ready: %s };
 }, ARGS);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const ready = %s;
+%s;
 const before = await __read();
 if (before.error) return { error: before.error, unsent: true };
+const ready = before.ready;
 if (!ready) return { error: "not ready", unsent: true };
 const shown = new Set(before.messages.map(m => m.id));
 const sel = %q;
@@ -352,15 +410,16 @@ await sleep(1500);
 const after = await __read();
 const settled = after.error ? null : fresh(after.messages);
 return { sent: true, clicked, id: (settled || hit).id };
-`, sitePrelude, challengeJS, museMessagesJS, museThreadJS, museSignedInJS, museSignedOutJS, museWaitJS(15000), museComposerSel, museSendSel, wait.Milliseconds())
+`, sitePrelude, challengeJS, museAuthJS, museMessagesJS, museThreadJS, museChatLogJS, museSignedOutJS, museReadyJS, museWaitJS(20000), museComposerSel, museSendSel, wait.Milliseconds())
 }
 
 // museUnsent is the refusal for a send stopped before the click: nothing was typed into a sent message, so it
 // failed (a clean resend is safe), never unconfirmed. A thread that is gone is NOT_FOUND, a signed-out or blocked
-// page is AUTH_FAILED or HUMAN_CHECK_REQUIRED; the rest are refusals that a retry of the same send would not change.
+// page is AUTH_FAILED or HUMAN_CHECK_REQUIRED, a page not yet ready is a retryable UPSTREAM_ERROR; the rest are
+// refusals that a retry of the same send would not change.
 func museUnsent(msg string) error {
 	switch msg {
-	case "auth", "human check", "no thread":
+	case "auth", "human check", "no thread", "not ready":
 		return dotsError(msg)
 	default:
 		return &provider.Error{Code: provider.CodeRequestFailed}
@@ -508,11 +567,16 @@ var (
 // intercepting the Next.js server action payload (with exact percentUsed, resetsAt, quotaStatus, topupBalance/Total)
 // and falling back to the rendered dialog text when React serves cached state. Always closes the dialog before returning.
 func (museSite) readQuota(ctx context.Context, a *Adapter, credential string) ([]provider.QuotaReading, error) {
-	script := siteScript(a.site.AppURL, `^https://muse\.ai/`, nil, fmt.Sprintf(`
-await page.waitForFunction(() => %s, undefined, { timeout: 6000 }).catch(() => {});
+	script := siteScript(a.site.AppURL, `^https://muse\.ai/(?!(?:login|signin|auth)(?:/|$))`, nil, fmt.Sprintf(`
+await page.waitForFunction(() => {
+%s
+%s
+  return __museSignedIn() || __challenged() || __museSignedOut();
+}, undefined, { timeout: 10000 }).catch(() => {});
 const signedIn = await page.evaluate(() => {
 %s
-  return { ok: %s, err: %s };
+%s
+  return { ok: __museSignedIn(), err: %s };
 });
 if (!signedIn.ok) return { error: signedIn.err };
 await page.evaluate(() => {
@@ -588,7 +652,7 @@ try {
   await page.keyboard.press("Escape").catch(() => {});
 }
 return out;
-`, museSignedInJS, challengeJS, museSignedInJS, museSignedOutJS))
+`, challengeJS, museAuthJS, challengeJS, museAuthJS, museSignedOutJS))
 
 	var r struct {
 		Error        string   `json:"error"`
