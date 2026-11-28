@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -106,9 +107,9 @@ func TestMuseSite(t *testing.T) {
 		t.Fatal("a foreign session reached the browser")
 	}
 
-	// Signed out (a landing page, no chat log): AUTH_FAILED. A send whose message never reads back: unconfirmed.
+	// Signed out (a landing page with positive signed-out markers): AUTH_FAILED. A send whose message never reads back: unconfirmed.
 	out := siteDriver(t, map[string]any{
-		"signedIn, title":                map[string]any{"signedIn": false, "title": "Muse — Your Personal AI Agent from Meta"},
+		"signedIn, title":                map[string]any{"signedIn": false, "signedOut": true, "title": "Muse — Your Personal AI Agent from Meta"},
 		"threads.push":                   map[string]any{"error": "auth"},
 		"const before = await __read();": map[string]any{"sent": false, "clicked": true},
 	})
@@ -125,6 +126,20 @@ func TestMuseSite(t *testing.T) {
 	auth := siteDriver(t, map[string]any{"const before = await __read();": map[string]any{"error": "auth"}})
 	if _, err := New(SiteMuse, auth).Send(ctx, cred, sessions[0].SessionRef(), provider.Outgoing{Text: "hi"}, provider.SendContext{}); !isAuthFailed(err) {
 		t.Fatalf("Send signed out = %v, want AUTH_FAILED", err)
+	}
+
+	// Signed-in home page whose title is plain "Muse" (no "—") and whose sidebar has no thread rows: succeeds with main only.
+	plainHome := siteDriver(t, map[string]any{
+		"signedIn, title": map[string]any{"signedIn": true, "title": "Muse"},
+		"threads.push":    map[string]any{"threads": []any{}},
+	})
+	plainAcct, err := New(SiteMuse, plainHome).Verify(ctx, cred)
+	if err != nil || plainAcct.ExternalAccountID != "muse:mac-2" || plainAcct.Alias != "" {
+		t.Fatalf("Verify plain Muse title = %+v, err=%v", plainAcct, err)
+	}
+	plainSessions, err := New(SiteMuse, plainHome).ListSessions(ctx, cred)
+	if err != nil || len(plainSessions) != 1 || plainSessions[0].ExternalID != "main" {
+		t.Fatalf("ListSessions with collapsed sidebar = %+v, err=%v", plainSessions, err)
 	}
 
 	// A side chat that is gone (Muse redirects it to the main chat): NOT_FOUND for a read, nothing sent for a send.
@@ -148,15 +163,22 @@ func TestMuseSendOutcomes(t *testing.T) {
 	ctx := context.Background()
 	cred := EncodeCredential(Credential{MachineID: "mac-2", Backend: "ego"})
 	ref := provider.SessionRef{ExternalID: museSideID}
-	for _, msg := range []string{"not ready", "no composer", "not sent"} {
+	for _, msg := range []string{"no composer", "not sent"} {
 		d := siteDriver(t, map[string]any{"const before = await __read();": map[string]any{"error": msg, "unsent": true}})
 		res, err := New(SiteMuse, d).Send(ctx, cred, ref, provider.Outgoing{Text: "hi"}, provider.SendContext{})
 		if !provider.IsRefusal(err) || provider.CodeOf(err) != provider.CodeRequestFailed || res.Status == provider.Unconfirmed {
 			t.Fatalf("Send %q = %+v, err=%v, want a REQUEST_FAILED refusal", msg, res, err)
 		}
 	}
+	// A page not ready before the click sent nothing: retryable UPSTREAM_ERROR refusal (safe to resend, never AUTH_FAILED or unconfirmed).
+	notReady := siteDriver(t, map[string]any{"const before = await __read();": map[string]any{"error": "not ready", "unsent": true}})
+	res, err := New(SiteMuse, notReady).Send(ctx, cred, ref, provider.Outgoing{Text: "hi"}, provider.SendContext{})
+	var pe *provider.Error
+	if !provider.IsRefusal(err) || !errors.As(err, &pe) || pe.Code != provider.CodeUpstreamError || !pe.Retryable || res.Status == provider.Unconfirmed {
+		t.Fatalf("Send \"not ready\" = %+v, err=%v, want a retryable UPSTREAM_ERROR refusal", res, err)
+	}
 	d := siteDriver(t, map[string]any{"const before = await __read();": map[string]any{"error": "not sent", "clicked": true}})
-	res, err := New(SiteMuse, d).Send(ctx, cred, ref, provider.Outgoing{Text: "hi"}, provider.SendContext{})
+	res, err = New(SiteMuse, d).Send(ctx, cred, ref, provider.Outgoing{Text: "hi"}, provider.SendContext{})
 	if err != nil || res.Status != provider.Unconfirmed {
 		t.Fatalf("Send not sent after the click = %+v, err=%v, want unconfirmed", res, err)
 	}
@@ -298,69 +320,144 @@ func TestMuseUntitledSideChats(t *testing.T) {
 	keep("titled", after, ids[7], ids[3])
 }
 
-// Cloudflare's "Verify you are human" in front of muse.ai is "human check", a signed-out landing page "auth", and a
-// signed-in page with its chat log neither, as the page scripts see them.
+// Cloudflare's "Verify you are human" in front of muse.ai is "human check", a page with positive signed-out markers
+// is "auth", a blank/loading/error page with neither is "not ready", and any signed-in Muse surface is "signed in".
 func TestMusePageTellsHumanCheckApart(t *testing.T) {
-	expr := `(` + museSignedInJS + `) ? "signed in" : ` + museSignedOutJS
+	prelude := challengeJS + museAuthJS
+	expr := `__museSignedIn() ? "signed in" : ` + museSignedOutJS
 	for _, tc := range []struct {
 		name string
 		page map[string]any
 		want string
 	}{
 		{"interstitial form", map[string]any{"url": "https://muse.ai/", "selectors": []string{"#challenge-form"}}, `"human check"`},
+		{"interstitial stage", map[string]any{"url": "https://muse.ai/", "selectors": []string{"#challenge-stage"}}, `"human check"`},
 		{"turnstile frame", map[string]any{"url": "https://muse.ai/thread/" + museSideID, "selectors": []string{`iframe[src*="challenges.cloudflare.com"]`}}, `"human check"`},
-		{"challenge script alone", map[string]any{"url": "https://muse.ai/", "selectors": []string{`script[src*="/cdn-cgi/challenge-platform/"]`}}, `"auth"`},
-		{"signed-out landing", map[string]any{"url": "https://muse.ai/", "title": "Just a moment...", "text": "Verify you are human"}, `"auth"`},
+		{"signed-out auth pane", map[string]any{"url": "https://muse.ai/", "selectors": []string{`[data-testid="native-auth-access-pane"]`}}, `"auth"`},
+		{"signed-out hatch.login trace policy", map[string]any{"url": "https://muse.ai/", "htmlAttrs": map[string]string{"data-hatch-initial-trace-policy": "hatch.login"}}, `"auth"`},
+		{"signed-out landing full markers", map[string]any{
+			"url":       "https://muse.ai/",
+			"title":     "Muse — Your Personal AI Agent from Meta",
+			"htmlAttrs": map[string]string{"data-hatch-initial-trace-policy": "hatch.login"},
+			"selectors": []string{`[data-testid="native-auth-access-pane"]`, `script[src*="/cdn-cgi/challenge-platform/"]`},
+		}, `"auth"`},
+		{"signed-out login path", map[string]any{"url": "https://muse.ai/login"}, `"auth"`},
+		{"signed-out signin path", map[string]any{"url": "https://muse.ai/signin"}, `"auth"`},
+		{"signed-out auth path", map[string]any{"url": "https://muse.ai/auth/callback"}, `"auth"`},
+		{"blank hydrating home page", map[string]any{"url": "https://muse.ai/"}, `"not ready"`},
+		{"blank hydrating thread page", map[string]any{"url": "https://muse.ai/thread/" + museSideID}, `"not ready"`},
+		{"temporary 5xx error page", map[string]any{"url": "https://muse.ai/", "title": "502 Bad Gateway", "text": "502 Bad Gateway"}, `"not ready"`},
+		{"challenge script alone without auth markers", map[string]any{"url": "https://muse.ai/", "selectors": []string{`script[src*="/cdn-cgi/challenge-platform/"]`}}, `"not ready"`},
+		{"text only without interstitial or auth markers", map[string]any{"url": "https://muse.ai/", "title": "Just a moment...", "text": "Verify you are human"}, `"not ready"`},
+		{"signed in with chat log", map[string]any{"url": "https://muse.ai/", "title": "Muse", "selectors": []string{`[role="log"][data-hatch-chat-column]`}}, `"signed in"`},
 		{"signed in with a frame", map[string]any{"url": "https://muse.ai/", "selectors": []string{`[role="log"][data-hatch-chat-column]`, `iframe[src*="challenges.cloudflare.com"]`}}, `"signed in"`},
+		{"signed in with thread row only", map[string]any{"url": "https://muse.ai/", "selectors": []string{`[data-testid="hatch-thread-row"]`}}, `"signed in"`},
+		{"signed in with Chinese composer only", map[string]any{"url": "https://muse.ai/", "selectors": []string{`textarea[aria-label="消息"]`}}, `"signed in"`},
+		{"signed in with English composer only", map[string]any{"url": "https://muse.ai/", "selectors": []string{`textarea[aria-label="Message" i]`}}, `"signed in"`},
+		{"signed in wins over stale auth markers", map[string]any{
+			"url":       "https://muse.ai/",
+			"htmlAttrs": map[string]string{"data-hatch-initial-trace-policy": "hatch.login"},
+			"selectors": []string{`textarea[aria-label="Message" i]`, `[data-testid="native-auth-access-pane"]`},
+		}, `"signed in"`},
 	} {
-		if got := runPageJS(t, challengeJS, tc.page, expr); got != tc.want {
+		if got := runPageJS(t, prelude, tc.page, expr); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
 		}
 	}
-	for name, script := range map[string]string{"list": "threads.push", "messages": "__museMessages(ARGS.limit), 40000", "send": "const before = await __read();"} {
-		d := siteDriver(t, map[string]any{"threads.push": map[string]any{"threads": []any{}}, "__museMessages(ARGS.limit), 40000": map[string]any{}, "const before = await __read();": map[string]any{"error": "unsent", "unsent": true}, "signedIn, title": map[string]any{"signedIn": true}})
+	// When a signed-in marker (composer/thread row) is present but the chat column is not yet mounted, __museError()
+	// must report "not ready", never "auth" or "human check".
+	if got := runPageJS(t, prelude, map[string]any{
+		"url":       "https://muse.ai/",
+		"selectors": []string{`textarea[aria-label="Message" i]`, `iframe[src*="challenges.cloudflare.com"]`},
+	}, museSignedOutJS); got != `"not ready"` {
+		t.Errorf("partial signed-in page error = %s, want \"not ready\"", got)
+	}
+
+	for _, name := range []string{"verify", "list", "messages", "send", "quota"} {
+		d := siteDriver(t, map[string]any{
+			"signedIn, title":                map[string]any{"signedIn": true},
+			"threads.push":                   map[string]any{"threads": []any{}},
+			"__museMessages(ARGS.limit), 4":  map[string]any{},
+			"const before = await __read();": map[string]any{"error": "not ready", "unsent": true},
+			"window.__pacOrigFetch":          map[string]any{"unavailable": true},
+		})
 		a := New(SiteMuse, d)
 		cred := EncodeCredential(Credential{MachineID: "mac-2", Backend: "ego"})
 		switch name {
+		case "verify":
+			_, _ = a.Verify(context.Background(), cred)
 		case "list":
 			_, _ = a.ListSessions(context.Background(), cred)
 		case "messages":
 			_, _ = a.ListMessages(context.Background(), cred, provider.SessionRef{ExternalID: "main"}, provider.ListOptions{})
-		default:
+		case "send":
 			_, _ = a.Send(context.Background(), cred, provider.SessionRef{ExternalID: "main"}, provider.Outgoing{Text: "hi"}, provider.SendContext{})
+		case "quota":
+			_, _ = a.ReadQuota(context.Background(), cred)
 		}
 		sc := d.gotReqs[0].Script
-		if !strings.Contains(sc, script) || !strings.Contains(sc, "const __challenged") || !strings.Contains(sc, "return { error: "+museSignedOutJS+" }") {
-			t.Errorf("the %s script does not tell a human check from signed out", name)
+		if !strings.Contains(sc, "const __challenged") || !strings.Contains(sc, "const __museSignedOut") {
+			t.Errorf("the %s script lacks positive signed-out / human-check helpers", name)
+		}
+		if name != "verify" && !strings.Contains(sc, museSignedOutJS) {
+			t.Errorf("the %s script does not use %s", name, museSignedOutJS)
+		}
+	}
+	// readQuota stays on signed-in muse.ai pages but reloads when the tab is on /login, /signin, or /auth.
+	qd := &scriptDriver{answer: func(string) (RunResult, error) { return RunResult{Output: `{"unavailable":true}`}, nil }}
+	_, _ = New(SiteMuse, qd).ReadQuota(context.Background(), EncodeCredential(Credential{MachineID: "mac-2", Backend: "ego"}))
+	if got := runTabScript(t, qd.scripts[0], "https://muse.ai/", "complete", nil).gotos(); len(got) != 0 {
+		t.Errorf("readQuota on https://muse.ai/ reloaded: %v", got)
+	}
+	for _, u := range []string{"https://muse.ai/login", "https://muse.ai/signin", "https://muse.ai/auth"} {
+		if got := runTabScript(t, qd.scripts[0], u, "complete", nil).gotos(); len(got) != 1 || got[0] != "https://muse.ai/" {
+			t.Errorf("readQuota on %s gotos = %v, want [https://muse.ai/]", u, got)
 		}
 	}
 }
 
-// Muse's "human check" reaches the owner as HUMAN_CHECK_REQUIRED (problems.go's wording), signed out as AUTH_FAILED,
-// at pairing, sync and send, through the same mapper as Dots and Gemini; a send it stopped sent nothing.
+// Muse's "human check" reaches the owner as HUMAN_CHECK_REQUIRED, positive signed-out as AUTH_FAILED, and a transient
+// not-ready page as a retryable UPSTREAM_ERROR across verify, listSessions, listMessages and send (never AUTH_FAILED).
 func TestMuseHumanCheckIsItsOwnCode(t *testing.T) {
 	ctx := context.Background()
 	cred := EncodeCredential(Credential{MachineID: "mac-2", Backend: "ego"})
-	for _, tc := range []struct{ msg, code string }{{"human check", provider.CodeHumanCheck}, {"auth", provider.CodeAuthFailed}} {
+	for _, tc := range []struct {
+		msg       string
+		code      string
+		retryable bool
+	}{
+		{"human check", provider.CodeHumanCheck, false},
+		{"auth", provider.CodeAuthFailed, false},
+		{"not ready", provider.CodeUpstreamError, true},
+	} {
 		d := siteDriver(t, map[string]any{
-			"signedIn, title":                map[string]any{"signedIn": false, "challenged": tc.msg == "human check"},
+			"signedIn, title":                map[string]any{"signedIn": false, "challenged": tc.msg == "human check", "signedOut": tc.msg == "auth"},
 			"threads.push":                   map[string]any{"error": tc.msg},
 			"__museMessages(ARGS.limit), 4":  map[string]any{"error": tc.msg},
 			"const before = await __read();": map[string]any{"error": tc.msg, "unsent": true},
 		})
 		a := New(SiteMuse, d)
-		if _, err := a.Verify(ctx, cred); provider.CodeOf(err) != tc.code {
-			t.Errorf("verify %q: %v, want %s", tc.msg, err, tc.code)
+		check := func(op string, err error) {
+			t.Helper()
+			var pe *provider.Error
+			if !errors.As(err, &pe) || pe.Code != tc.code || pe.Retryable != tc.retryable {
+				t.Errorf("%s %q: %v, want code=%s retryable=%v", op, tc.msg, err, tc.code, tc.retryable)
+			}
 		}
-		if _, err := a.ListSessions(ctx, cred); provider.CodeOf(err) != tc.code {
-			t.Errorf("list %q: %v, want %s", tc.msg, err, tc.code)
-		}
-		if _, err := a.ListMessages(ctx, cred, provider.SessionRef{ExternalID: museSideID}, provider.ListOptions{}); provider.CodeOf(err) != tc.code {
-			t.Errorf("messages %q: %v, want %s", tc.msg, err, tc.code)
-		}
+		_, err := a.Verify(ctx, cred)
+		check("verify", err)
+		_, err = a.ListSessions(ctx, cred)
+		check("list", err)
+		_, err = a.ListMessages(ctx, cred, provider.SessionRef{ExternalID: museSideID}, provider.ListOptions{})
+		check("messages", err)
 		res, err := a.Send(ctx, cred, provider.SessionRef{ExternalID: museSideID}, provider.Outgoing{Text: "hi"}, provider.SendContext{})
-		if provider.CodeOf(err) != tc.code || !provider.IsRefusal(err) || res.Status != "" {
+		check("send", err)
+		if !provider.IsRefusal(err) || res.Status != "" {
 			t.Errorf("send %q: %+v, %v, want a %s refusal", tc.msg, res, err, tc.code)
+		}
+		qdrv := siteDriver(t, map[string]any{"window.__pacOrigFetch": map[string]any{"error": tc.msg}})
+		if got, err := New(SiteMuse, qdrv).ReadQuota(ctx, cred); err != nil || len(got) != 0 {
+			t.Errorf("readQuota %q: %+v, %v, want nil, nil", tc.msg, got, err)
 		}
 	}
 }
