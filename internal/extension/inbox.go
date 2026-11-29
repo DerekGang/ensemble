@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 
 	"github.com/nwverse/ensemble/internal/core"
+	"github.com/nwverse/ensemble/internal/names"
 	"github.com/nwverse/ensemble/internal/protocol"
 	"github.com/nwverse/ensemble/internal/provider/browser"
 )
@@ -340,8 +341,10 @@ func thingOf(c chat, msgs []protocol.Message, since int64, cfg inboxConfig) (wir
 	if n := len(real); n > 0 && real[n-1].Role == protocol.RoleUser {
 		t.Done = wire.ConnectorDoneReplied
 	}
-	if strings.HasPrefix(s.AvatarURL, "https://") {
+	if names.HTTPS(s.AvatarURL) {
 		t.Avatar = s.AvatarURL
+	} else if icon := names.Icon(s.Provider); names.HTTPS(icon) {
+		t.Avatar = icon
 	}
 	if canReply {
 		t.CanReply = true

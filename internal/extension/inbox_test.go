@@ -20,6 +20,7 @@ import (
 
 	pac "github.com/nwverse/ensemble"
 	"github.com/nwverse/ensemble/internal/core"
+	"github.com/nwverse/ensemble/internal/names"
 	"github.com/nwverse/ensemble/internal/protocol"
 	"github.com/nwverse/ensemble/internal/provider"
 	"github.com/nwverse/ensemble/internal/provider/echo"
@@ -1386,5 +1387,30 @@ func TestPushAttentionGuards(t *testing.T) {
 	n.pushAttention(context.Background())
 	if got := e.alerts(); len(got) != 1 {
 		t.Fatalf("the one that waits should be alerted: %+v", got)
+	}
+}
+
+// An Inbox row can only pass an https avatar to Persona's avatar proxy: a data URL (such as a Grok Bot's generated
+// SVG shape) falls back to the product's official https icon instead of leaving the row without a picture.
+func TestInboxAvatarFallsBackFromDataURLToProductIcon(t *testing.T) {
+	now := time.Now().UnixMilli()
+	base := func(provider, avatar string) chat {
+		return chat{
+			acct: protocol.Account{AccountID: "a1", Provider: provider, DisplayName: "Grok Bot · example", Status: protocol.AccountActive},
+			sess: protocol.Session{SessionKey: "agent:" + provider + ":a1:bot/", AccountID: "a1", Provider: provider, Title: "Helper", CanSend: true, RankTimeMs: now, AvatarURL: avatar},
+		}
+	}
+	got, _, _ := thingOf(base("grok_bot", "data:image/svg+xml;base64,PHN2Zy8+"), nil, 0, inboxConfig{On: true})
+	if got.Avatar != names.Icon("grok_bot") {
+		t.Fatalf("svg data URL avatar = %q, want %q", got.Avatar, names.Icon("grok_bot"))
+	}
+	custom := "https://images.example.com/bot.png"
+	got, _, _ = thingOf(base("grok_bot", custom), nil, 0, inboxConfig{On: true})
+	if got.Avatar != custom {
+		t.Fatalf("custom https avatar = %q, want %q", got.Avatar, custom)
+	}
+	got, _, _ = thingOf(base("echo", "data:image/svg+xml;base64,PHN2Zy8+"), nil, 0, inboxConfig{On: true})
+	if got.Avatar != "" {
+		t.Fatalf("provider without product icon got %q, want empty", got.Avatar)
 	}
 }

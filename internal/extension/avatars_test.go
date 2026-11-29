@@ -290,3 +290,45 @@ func TestDotOwnPictureOnThePages(t *testing.T) {
 		})
 	}
 }
+
+// agentsrc.status carries each account's own picture when it has one, else its product's official icon (so Persona
+// can proxy account avatars even when an account has no single shared bot picture).
+func TestAgentSourceStatusAccountAvatarFallsBackToProductIcon(t *testing.T) {
+	reg := provider.NewRegistry(
+		withPicture{named{"grok_bot"}, ""},
+		withPicture{named{"dots"}, "https://cdn.example.com/dot.png"},
+		withPicture{named{"echo"}, ""},
+	)
+	club := core.New(core.Options{Registry: reg, FollowUps: []time.Duration{}, WatchLimit: -1})
+	defer club.Close()
+	h := startHub(t, exttest.Serve(t, Program(club, pac.Version())))
+	info := &wire.ExtensionInfo{ID: ID, Version: pac.Version(), Dir: t.TempDir(), DataDir: t.TempDir()}
+	if err := h.call("initialize", wire.InitializeParams{Protocol: ext.Protocol, Extension: info, Plugin: info,
+		Config: json.RawMessage(`{"demo_echo":true}`)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	space, _ := club.Space(ctx, core.DefaultSpace)
+	for _, p := range []string{"grok_bot", "dots", "echo"} {
+		if _, err := space.AddAccount(ctx, protocol.AddAccountParams{Provider: p, Credential: "fixture-credential-" + p}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var st protocol.StatusResult
+	if err := h.call("agentsrc.status", map[string]any{"contribution": Contribution}, &st); err != nil {
+		t.Fatalf("agentsrc.status: %v", err)
+	}
+	got := map[string]string{}
+	for _, a := range st.Accounts {
+		got[a.Provider] = a.AvatarURL
+	}
+	if got["grok_bot"] != names.Icon("grok_bot") {
+		t.Errorf("grok_bot account avatar = %q, want %q", got["grok_bot"], names.Icon("grok_bot"))
+	}
+	if got["dots"] != "https://cdn.example.com/dot.png" {
+		t.Errorf("dots own picture = %q, want custom URL", got["dots"])
+	}
+	if got["echo"] != "" {
+		t.Errorf("echo account avatar = %q, want empty", got["echo"])
+	}
+}

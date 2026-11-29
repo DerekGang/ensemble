@@ -23,6 +23,7 @@ import (
 
 	pac "github.com/nwverse/ensemble"
 	"github.com/nwverse/ensemble/internal/core"
+	"github.com/nwverse/ensemble/internal/names"
 	"github.com/nwverse/ensemble/internal/protocol"
 	"github.com/nwverse/ensemble/internal/provider/browser"
 	"github.com/nwverse/ensemble/internal/provider/echo"
@@ -198,7 +199,18 @@ func program(club *core.Club, version string, push pushFunc, onRound func()) ext
 				if !slices.Contains(protocol.AgentSourceMethods, method) {
 					return nil, ext.UnknownMethod(protocol.AgentSourceNamespace + "." + method)
 				}
-				return club.Call(ctx, core.DefaultSpace, protocol.AgentSourceNamespace+"."+method, params)
+				res, err := club.Call(ctx, core.DefaultSpace, protocol.AgentSourceNamespace+"."+method, params)
+				if err == nil && method == protocol.MethodStatus {
+					if st, ok := res.(protocol.StatusResult); ok {
+						for i := range st.Accounts {
+							if st.Accounts[i].AvatarURL == "" {
+								st.Accounts[i].AvatarURL = names.Icon(st.Accounts[i].Provider)
+							}
+						}
+						return st, nil
+					}
+				}
+				return res, err
 			},
 		},
 	}
