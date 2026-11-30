@@ -165,6 +165,10 @@ type pageState struct {
 	// Chan and Repos are the 仓库 page's channel and repositories (repos_page.go), for 重新检测并挂载.
 	Chan  string `json:"c,omitempty"`
 	Repos string `json:"r,omitempty"`
+	// Machine and Discovered keep the selected computer and JSON-encoded discovered Google accounts on Gemini's
+	// pairing page (kept as strings so pageState stays comparable).
+	Machine    string `json:"m,omitempty"`
+	Discovered string `json:"gd,omitempty"`
 }
 
 // Providers paired by pasting a key on the accounts page. Grok Bot signs in through its own page instead, and
@@ -273,7 +277,7 @@ func (a *accounts) view(ctx context.Context, r *ext.UIRequest, st pageState) *wi
 	case st.Page == pageGrok:
 		v = a.grokView(ctx, l, &st)
 	case st.Page == pageBrowserPair:
-		v = a.browserPairView(ctx, l, st)
+		v = a.browserPairView(ctx, r, l, &st)
 	case st.Page == pageDone:
 		v = a.doneView(ctx, l, st)
 	case st.Page == pageAdd:
@@ -391,14 +395,14 @@ func (o overview) nextStep(l lang, at string) (wire.Component, bool) {
 	case len(o.broken) > 0:
 		acct := o.broken[0]
 		return wire.Component{Type: "row", Key: "next-" + acct.AccountID, Icon: "warning",
-			Title:    l.t("先修好「", "First fix ") + accountTitle(l, acct) + l.t("」", ""),
+			Title:    l.t("先修好「", "First fix ") + accountTitleWithEmail(l, acct) + l.t("」", ""),
 			Subtitle: problemWords(l, acct) + l.t(" 点这里打开它。", " Tap to open it."),
 			Badge:    &wire.Badge{Text: l.t("要处理", "Needs you"), Tone: wire.ToneCaution},
 			Action:   openAccount(l, at, acct)}, true
 	case len(o.exhausted) > 0:
 		acct := o.exhausted[0]
 		return wire.Component{Type: "row", Key: "next-" + acct.AccountID, Icon: "warning",
-			Title:    l.t("「", "") + accountTitle(l, acct) + l.t("」的额度用完了", " is out of allowance"),
+			Title:    l.t("「", "") + accountTitleWithEmail(l, acct) + l.t("」的额度用完了", " is out of allowance"),
 			Subtitle: l.t("发消息前会先提示拦截；点这里查看重置时间或立即同步。", "Sends pause with a warning; tap to see the reset time or sync."),
 			Badge:    &wire.Badge{Text: l.t("额度用完", "Used up"), Tone: wire.ToneDanger},
 			Action:   openAccount(l, at, acct)}, true
@@ -452,14 +456,14 @@ func (o overview) cardStats(l lang) []wire.Stat {
 		fmt.Sprint(len(o.broken))), Tone: wire.TonePositive, Detail: l.t("都没问题", "none")}
 	if n := len(o.broken); n > 0 {
 		need.Tone = wire.ToneCaution
-		need.Detail = l.t("「", "") + accountTitle(l, o.broken[0]) + l.t("」", "")
+		need.Detail = l.t("「", "") + accountTitleWithEmail(l, o.broken[0]) + l.t("」", "")
 		if n > 1 {
 			need.Detail += l.t(" 等", " and more")
 		}
 	} else if n := len(o.exhausted); n > 0 {
 		need.Value = l.t(fmt.Sprintf("%d 个", n), fmt.Sprint(n))
 		need.Tone = wire.ToneDanger
-		need.Detail = l.t("「"+accountTitle(l, o.exhausted[0])+"」额度用完", accountTitle(l, o.exhausted[0])+" out of allowance")
+		need.Detail = l.t("「"+accountTitleWithEmail(l, o.exhausted[0])+"」额度用完", accountTitleWithEmail(l, o.exhausted[0])+" out of allowance")
 	} else if n := len(o.low); n > 0 {
 		need.Detail = l.t(fmt.Sprintf("%d 个额度快用完", n), fmt.Sprintf("%d low on allowance", n))
 	}
@@ -676,12 +680,17 @@ func attention(acct protocol.Account) int {
 	return 4
 }
 
-// compactLine is an account's row subtitle on the home: the brand when the name does not carry it, then what is wrong
-// in a few words, that it is paused, or its quota summary and what the Persona assistant may do with it.
+// compactLine is an account's row subtitle on the home: the brand when the name does not carry it, the Google email
+// for Gemini when not already in the title, then what is wrong in a few words, that it is paused, or its quota
+// summary and what the Persona assistant may do with it.
 func compactLine(l lang, acct protocol.Account, c clock) string {
 	var parts []string
-	if brand := providerName(l, acct.Provider); !strings.Contains(accountTitle(l, acct), brand) {
+	title := accountTitle(l, acct)
+	if brand := providerName(l, acct.Provider); !strings.Contains(title, brand) {
 		parts = append(parts, brand)
+	}
+	if acct.Provider == providerGemini && acct.Email != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(acct.Email)) {
+		parts = append(parts, acct.Email)
 	}
 	switch {
 	case acct.Status == protocol.AccountError || acct.LastError != "":
@@ -740,12 +749,16 @@ func avatarOf(r *ext.UIRequest, l lang, acct *protocol.Account, provider string)
 	return av
 }
 
-// accountLine is an account's row subtitle: the brand when the name does not carry it, the state in words and what
-// the Persona assistant may do with it.
+// accountLine is an account's row subtitle: the brand when the name does not carry it, the Google email for Gemini
+// when not already in the title, the state in words and what the Persona assistant may do with it.
 func accountLine(l lang, acct protocol.Account, c clock) string {
 	var parts []string
-	if brand := providerName(l, acct.Provider); !strings.Contains(accountTitle(l, acct), brand) {
+	title := accountTitle(l, acct)
+	if brand := providerName(l, acct.Provider); !strings.Contains(title, brand) {
 		parts = append(parts, brand)
+	}
+	if acct.Provider == providerGemini && acct.Email != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(acct.Email)) {
+		parts = append(parts, acct.Email)
 	}
 	switch {
 	case acct.Status == protocol.AccountError:
@@ -918,8 +931,8 @@ func (a *accounts) accountView(ctx context.Context, r *ext.UIRequest, l lang, st
 		info.Items[0] = wire.Component{Type: "header", Key: "head", Title: accountTitle(l, acct),
 			Subtitle: providerName(l, acct.Provider), Avatar: avatarOf(r, l, &acct, acct.Provider)}
 	}
-	if acct.Email != "" {
-		// The name above shows only the part before @.
+	if acct.Email != "" && !strings.EqualFold(acct.OwnerName, acct.Email) {
+		// The name above may shorten or omit the email address; keep the full address here.
 		info.Items = append(info.Items, wire.Component{Type: "row", Title: l.t("邮箱", "Email"), Value: acct.Email})
 	}
 	info.Items = append(info.Items, []wire.Component{
@@ -1754,10 +1767,15 @@ func (a *accounts) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionRe
 			return failed(explain(l, err, place{Provider: st.Provider, Pairing: pairKey}), cred)
 		}
 		return a.added(ctx, r, acct), nil
+	case actBrowserDiscover:
+		return a.discoverGeminiAction(ctx, r, l, st)
 	case actBrowserPair:
 		if !a.available(st.Provider) {
 			return refuse(l.t("这类账号还没打开：先到 ", "Not switched on: first switch on ") + settingsPath(l) +
 				l.t(" 里打开「"+settingBrowser+"」", " → \""+settingBrowser+"\""))
+		}
+		if st.Provider == providerGemini && (len(st.Discovered) > 0 || strings.TrimSpace(r.Values[fieldGeminiAccounts]) != "") {
+			return a.pairGeminiSelection(ctx, r, l, st)
 		}
 		if parseMachineChoice(r.Values[fieldMachine]).MachineID == "" {
 			return refuse(l.t("还没选电脑：在「用哪台电脑」里选一台，再点「检查登录并添加」", "No computer chosen: choose one, then try again"))
@@ -1831,6 +1849,16 @@ func accountName(a protocol.Account) string {
 	return names.Fallback(names.Default, a.Provider, a.DisplayName)
 }
 
+// accountNameWithEmail returns accountName(a), appending the Google email for Gemini accounts when not already
+// present in the name so multi-account and legacy Gemini accounts remain unmistakable.
+func accountNameWithEmail(a protocol.Account) string {
+	n := accountName(a)
+	if a.Provider == providerGemini && a.Email != "" && !strings.Contains(strings.ToLower(n), strings.ToLower(a.Email)) {
+		return n + " (" + a.Email + ")"
+	}
+	return n
+}
+
 // accountTitle is what an account is called on a page in l: the space's name for it in that language (owner-chosen
 // names as typed), else its service's, never the raw provider id.
 func accountTitle(l lang, a protocol.Account) string {
@@ -1838,6 +1866,16 @@ func accountTitle(l lang, a protocol.Account) string {
 		return a.DisplayNameEn
 	}
 	return names.Fallback(string(l), a.Provider, a.DisplayName)
+}
+
+// accountTitleWithEmail returns accountTitle(l, a), appending the Google email for Gemini accounts when not already
+// present in the title (e.g. legacy single-account rows or owner-renamed accounts on compact overview cards).
+func accountTitleWithEmail(l lang, a protocol.Account) string {
+	t := accountTitle(l, a)
+	if a.Provider == providerGemini && a.Email != "" && !strings.Contains(strings.ToLower(t), strings.ToLower(a.Email)) {
+		return t + " (" + a.Email + ")"
+	}
+	return t
 }
 
 // providerName is a service's name as people know it, in l (names.Brand, the one label table).

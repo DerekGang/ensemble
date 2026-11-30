@@ -367,6 +367,7 @@ type listedAccount struct {
 	AccountID        string `json:"account_id"`
 	Provider         string `json:"provider"`
 	Name             string `json:"name"`
+	Email            string `json:"email,omitempty"`
 	Status           string `json:"status"`
 	AssistantControl string `json:"assistant_control"`
 	// CanStart says club_agent_start can open a new session under this account (Gemini Tasks: a task in its task mode).
@@ -397,7 +398,7 @@ func (t *tools) list(ctx context.Context, a listArgs) (wire.ConnectorCallResult,
 			continue
 		}
 		acctLevel := levels[acct.AccountID]
-		la := listedAccount{AccountID: acct.AccountID, Provider: acct.Provider, Name: accountName(acct),
+		la := listedAccount{AccountID: acct.AccountID, Provider: acct.Provider, Name: accountNameWithEmail(acct), Email: acct.Email,
 			Status: acct.Status, AssistantControl: string(acctLevel), CanStart: canStart && space.CanStart(acct.Provider),
 			FollowLeases: []listedFollowLease{}, Sessions: []listedSession{}}
 		leaseBySession := map[string]listedFollowLease{}
@@ -425,7 +426,8 @@ func (t *tools) list(ctx context.Context, a listArgs) (wire.ConnectorCallResult,
 		if p, ok := problemOf("zh", acct.LastError, places.of(ctx, acct, acct.LastError)); ok {
 			la.Problem = p.Text("zh")
 		}
-		nameHit := q == "" || strings.Contains(strings.ToLower(la.Name), q)
+		nameHit := q == "" || strings.Contains(strings.ToLower(la.Name), q) ||
+			(la.Email != "" && strings.Contains(strings.ToLower(la.Email), q))
 		for _, s := range sessions.Sessions {
 			if active[s.SessionKey] {
 				continue
@@ -635,7 +637,7 @@ func (t *tools) describe(ctx context.Context, p wire.ConnectorCallParams) (wire.
 		}
 		actionName := "以你的身份在 " + accountName(acct) + " 新开会话"
 		if acct.Provider == providerGemini {
-			actionName = "以你的身份在 " + accountName(acct) + " 新开 Gemini 任务（任务模式，带远程计算机终端）"
+			actionName = "以你的身份在 " + accountNameWithEmail(acct) + " 新开 Gemini 任务（任务模式，带远程计算机终端）"
 		}
 		if acct.Quota != nil && acct.Quota.State == protocol.QuotaLow {
 			if acct.Quota.Percent != nil {

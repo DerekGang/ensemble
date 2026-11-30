@@ -179,12 +179,30 @@ func (s *Space) accountViewWithBackends(ctx context.Context, a store.Account, ba
 	return protocol.Account{AccountID: a.AccountID, Provider: a.Provider, DisplayName: cmp.Or(titles.zh[a.AccountID], names.Title(names.Default, a.Provider, a.DisplayName, a.NameSource)),
 		DisplayNameEn: cmp.Or(titles.en[a.AccountID], names.Title("en", a.Provider, a.DisplayName, a.NameSource)),
 		OwnerName:     ownerName(a),
-		Email:         names.Email(a.Provider, a.DisplayName, a.NameSource),
+		Email:         accountEmail(a),
 		Status:        a.Status, ExternalAccountID: a.ExternalAccountID, LastSyncedAt: a.LastSyncedAt, LastError: a.LastError,
 		SessionCount: len(sessions), AssistantControl: string(control), AssistantBackend: backends[a.AccountID],
 		InboxOff: s.InboxAccountsOff(ctx)[a.AccountID], ShowQuota: a.ShowQuota, QuotaDisplay: a.QuotaDisplay, Quota: s.quotaView(a, now),
 		Usage:     s.accountUsage(ctx, a.AccountID, now),
 		AvatarURL: ownAvatar(sessions)}, nil
+}
+
+// accountEmail is the account's email address when known: first from a shortened email alias (names.Email), and for
+// Gemini accounts also from ExternalAccountID ("gemini:<email>") so legacy single-account rows, name+email titles and
+// owner-renamed Gemini accounts still expose which Google account they belong to.
+func accountEmail(a store.Account) string {
+	if e := names.Email(a.Provider, a.DisplayName, a.NameSource); e != "" {
+		return e
+	}
+	if a.Provider == "gemini_tasks" {
+		if e, ok := strings.CutPrefix(strings.TrimSpace(a.ExternalAccountID), "gemini:"); ok {
+			e = strings.ToLower(strings.TrimSpace(e))
+			if strings.Contains(e, "@") && !strings.ContainsAny(e, " \t\n") {
+				return e
+			}
+		}
+	}
+	return ""
 }
 
 // ownAvatar is the account's own picture as its service gave it: the one picture all its listed main conversations

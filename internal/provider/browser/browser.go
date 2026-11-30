@@ -9,11 +9,14 @@ package browser
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/ensemble/internal/protocol"
@@ -54,19 +57,30 @@ type Driver interface {
 }
 
 // Credential is the non-secret target binding stored for a browser-backed account. Raw cookies never leave the
-// browser.
+// browser. AccountEmail and AuthUser bind a specific Google account (/u/<n>) when multiple accounts are signed in to
+// the same browser (Gemini); older credentials leave them empty and stay on the default account.
 type Credential struct {
-	MachineID string `json:"machine_id"`
-	Backend   string `json:"backend,omitempty"`
+	MachineID    string `json:"machine_id"`
+	Backend      string `json:"backend,omitempty"`
+	AccountEmail string `json:"account_email,omitempty"`
+	AuthUser     *int   `json:"auth_user,omitempty"`
 }
 
 // EncodeCredential formats a Credential for the vault.
 func EncodeCredential(c Credential) string {
+	c.MachineID = strings.TrimSpace(c.MachineID)
+	c.Backend = strings.TrimSpace(c.Backend)
+	c.AccountEmail = normalizeEmail(c.AccountEmail)
 	b, _ := json.Marshal(c)
 	return string(b)
 }
 
-// ParseCredential parses either JSON {"machine_id":"...","backend":"..."} or a plain "machine_id" string.
+func normalizeEmail(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// ParseCredential parses either JSON {"machine_id":"...","backend":"...","account_email":"...","auth_user":1}
+// or a plain "machine_id" string.
 func ParseCredential(raw string) (Credential, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -79,7 +93,11 @@ func ParseCredential(raw string) (Credential, error) {
 		}
 		c.MachineID = strings.TrimSpace(c.MachineID)
 		c.Backend = strings.TrimSpace(c.Backend)
+		c.AccountEmail = normalizeEmail(c.AccountEmail)
 		if c.MachineID == "" {
+			return Credential{}, &provider.Error{Code: provider.CodeAuthFailed}
+		}
+		if c.AuthUser != nil && *c.AuthUser < 0 {
 			return Credential{}, &provider.Error{Code: provider.CodeAuthFailed}
 		}
 		return c, nil
@@ -192,12 +210,67 @@ type Adapter struct {
 	// pictures keeps the pictures a site made in the page (a Dot's own avatar, scaled down to a data URL) by the
 	// picture's key, so a sync that finds the same picture again does not fetch and scale it again (dots.go).
 	pictures *pictureCache
+	// authUserMu guards authUsers: the latest resolved Google /u/<n> index per (machine, backend, email) so index
+	// drift discovered once does not need probing again on the next call.
+	authUserMu sync.Mutex
+	authUsers  map[string]int
 }
 
 // New creates a browser-backed provider.Adapter for site using driver.
 func New(site Site, driver Driver) *Adapter {
 	return &Adapter{site: site, driver: driver, timeout: 45 * time.Second, tabs: newTabs(DefaultTabRecycle),
-		pictures: newPictureCache(pictureCacheMax)}
+		pictures: newPictureCache(pictureCacheMax), authUsers: map[string]int{}}
+}
+
+// slotFor is the ego-lite task space slot for cred. Legacy single-account credentials stay on a.site.Slot; a
+// multi-account Gemini binding gets its own stable slot (pac-gemini-<8hex>, <= 32 chars matching Persona's slot
+// rules) so each Google account keeps its own tab and never navigates another account's tab away.
+func (a *Adapter) slotFor(cred Credential) string {
+	if a.site.Provider == SiteGeminiTasks.Provider {
+		if email := normalizeEmail(cred.AccountEmail); email != "" {
+			sum := sha256.Sum256([]byte(email))
+			return a.site.Slot + "-" + hex.EncodeToString(sum[:4])
+		}
+		if cred.AuthUser != nil && *cred.AuthUser > 0 {
+			return fmt.Sprintf("%s-u%d", a.site.Slot, *cred.AuthUser)
+		}
+	}
+	return a.site.Slot
+}
+
+func (a *Adapter) authUserKey(cred Credential) string {
+	email := normalizeEmail(cred.AccountEmail)
+	if email == "" {
+		return ""
+	}
+	return cred.MachineID + "\x00" + cred.Backend + "\x00" + email
+}
+
+func (a *Adapter) cachedAuthUser(cred Credential) (int, bool) {
+	key := a.authUserKey(cred)
+	if key == "" {
+		return 0, false
+	}
+	a.authUserMu.Lock()
+	defer a.authUserMu.Unlock()
+	idx, ok := a.authUsers[key]
+	return idx, ok
+}
+
+func (a *Adapter) noteAuthUser(cred Credential, idx *int) {
+	if idx == nil || *idx < 0 {
+		return
+	}
+	key := a.authUserKey(cred)
+	if key == "" {
+		return
+	}
+	a.authUserMu.Lock()
+	if a.authUsers == nil {
+		a.authUsers = map[string]int{}
+	}
+	a.authUsers[key] = *idx
+	a.authUserMu.Unlock()
 }
 
 // SetTabRecycle changes when the space's tab is closed and reopened (DefaultTabRecycle unless set).
@@ -262,7 +335,12 @@ func (a *Adapter) exec(ctx context.Context, rawCred, script string, out any, rea
 	if err != nil {
 		return err
 	}
-	lease, err := a.tabs.begin(ctx, cred.MachineID+"\x00"+cred.Backend, read)
+	slot := a.slotFor(cred)
+	leaseKey := cred.MachineID + "\x00" + cred.Backend
+	if slot != a.site.Slot {
+		leaseKey += "\x00" + slot
+	}
+	lease, err := a.tabs.begin(ctx, leaseKey, read)
 	if err != nil {
 		return notRun{&provider.Error{Code: provider.CodeNetworkError, Retryable: true}}
 	}
@@ -285,7 +363,7 @@ func (a *Adapter) exec(ctx context.Context, rawCred, script string, out any, rea
 	res, err := a.driver.Run(ctx, RunRequest{
 		MachineID: cred.MachineID,
 		Backend:   cred.Backend,
-		Slot:      a.site.Slot,
+		Slot:      slot,
 		Script:    script,
 		TimeoutMS: int(timeout / time.Millisecond),
 	})

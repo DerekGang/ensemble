@@ -25,6 +25,31 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.15 adds
+
+Multiple Google accounts signed in to the same browser can now be paired and driven independently for Gemini:
+- **Multi-account discovery & independent binding.** On Gemini's pairing page, choosing a computer discovers every
+  signed-in Google account on `gemini.google.com` (`/u/0/`, `/u/1/`, `/u/2/`, …) inside an isolated probe slot
+  (`pac-gemini-probe`) without disturbing active account tabs. You can see each account's name, Google email, and
+  whether it is already connected, then select one or more accounts to pair independently (deduplicated by
+  `gemini:<email>`).
+- **Strict `/u/<n>` routing, drift healing and anti-cross-account guard.** Every Gemini operation (chat sync, message
+  reads, sending, `club_agent_start` Task mode, `/u/<n>/usage?hl=en` allowance checks, remote computer status and
+  WebShell) runs in a dedicated per-account browser tab slot (`pac-gemini-<hash>`), prefixes `batchexecute` RPCs with
+  `/u/<n>/_/BardChatUi/data/batchexecute`, verifies the active page's signed-in email before reading or typing, and
+  automatically relocates the account if Google's `/u/<n>` index shifts. If the target Google account is no longer
+  signed in, the call fails closed (`AUTH_FAILED`) instead of operating on another account.
+- **Per-account `localStorage` isolation with smooth upgrade.** `ensemble.gemini.main`, `ensemble.gemini.tasks` and
+  `ensemble.gemini.computer` are scoped per account email hash (`ensemble.gemini.<kind>.<hash>`), while existing
+  single-account bindings continue working and `/u/0` migrates existing keys once without ever leaking them to `/u/1+`
+  accounts.
+- **Clear Google email display everywhere.** Gemini accounts show their Google email alongside their display name
+  (`Gemini · Name (email)`) across pairing candidates, Home, Overview card, Accounts list, account details, and
+  `club_agents_list` (which also exposes `email` and filters by email via `query`), including existing upgraded
+  accounts.
+
+No new permissions or configuration fields are added.
+
 ## What 0.7.14 adds
 
 The assistant can hand Gemini work that needs its remote computer:

@@ -105,6 +105,12 @@ func problemOf(l lang, code string, w place) (problem, bool) {
 		recheck = l.t("「添加」", "\"Add\"")
 	case pairBrowser:
 		recheck = l.t("「检查登录并添加」", "\"Check sign-in and add\"")
+	case pairGeminiDiscover:
+		recheck = l.t("「查找已登录的 Google 账号」", "\"Find signed-in Google accounts\"")
+	case pairGeminiRefind:
+		recheck = l.t("「重新查找」", "\"Find again\"")
+	case pairGeminiAdd:
+		recheck = l.t("「添加所选账号」", "\"Add selected\"")
 	}
 	// later is what happens next by itself: a paired account is tried again on its own, a pairing is not.
 	later := l.t("不用处理，稍后会自动再试", "nothing to do; it is tried again later on its own")
@@ -304,16 +310,24 @@ func basicPlace(acct protocol.Account) place {
 }
 
 // The pairing pages a failed pairing's words send the user back to, by their button: 「添加」 on the key page
-// (pairView), 「检查登录并添加」 on the browser one (browserPairView).
+// (pairView), 「检查登录并添加」 on the browser one (browserPairView), and Gemini's discovery / multi-account add
+// buttons.
 const (
-	pairKey     = "key"
-	pairBrowser = "browser"
+	pairKey            = "key"
+	pairBrowser        = "browser"
+	pairGeminiDiscover = "gemini_discover"
+	pairGeminiRefind   = "gemini_refind"
+	pairGeminiAdd      = "gemini_add"
 )
 
 // pairPlace is where a browser pairing on rawChoice (the machine field) would have lived.
 func (a *accounts) pairPlace(ctx context.Context, providerName, rawChoice string) place {
+	return a.pairPlaceMode(ctx, providerName, rawChoice, pairBrowser)
+}
+
+func (a *accounts) pairPlaceMode(ctx context.Context, providerName, rawChoice, mode string) place {
 	cred := parseMachineChoice(rawChoice)
-	w := place{Provider: providerName, Browser: true, Pairing: pairBrowser, Backend: cred.Backend}
+	w := place{Provider: providerName, Browser: true, Pairing: mode, Backend: cred.Backend}
 	if cred.MachineID != "" {
 		newPlacer(nil, a.browser).name(ctx, &w, cred.MachineID)
 	}
