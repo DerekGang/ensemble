@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -26,6 +27,14 @@ const (
 	// alongside a long localized note.
 	maxDiscoveredGoogle = 16
 	maxDiscoveredBytes  = 4096
+)
+
+// uiBatchPairBudget bounds serial multi-account Gemini pairing safely below Persona Hub's 20s ui.action timeout so
+// adding several Google accounts sequentially never hits HTTP 502 "扩展返回的界面无法显示" or spawns concurrent
+// tabs against ego lite.
+var (
+	uiBatchPairBudget    = 15 * time.Second
+	uiBatchPairMinRemain = 3 * time.Second
 )
 
 // discoveredGoogle is one signed-in Google account kept in pageState between discovery and selection.
@@ -132,9 +141,11 @@ func (a *accounts) browserPairView(ctx context.Context, r *ext.UIRequest, l lang
 			settingsPath(l)+l.t(" 里打开「"+settingBrowser+"」，保存后再回来添加。", " → \""+settingBrowser+"\", save, then come back."))
 	}
 	v := &wire.View{Title: title}
+	var machines []browser.Machine
 	var choices []wire.Choice
 	if a.browser != nil {
-		machines, err := a.browser.Machines(ctx)
+		var err error
+		machines, err = a.browser.Machines(ctx)
 		if err != nil {
 			v.Sections = []wire.Section{{Items: []wire.Component{{Type: "text", Text: l.t("查不到你的电脑：", "Could not list your computers: ") + reason(l, err, "")}}}}
 			return v
@@ -170,13 +181,24 @@ func (a *accounts) browserPairView(ctx context.Context, r *ext.UIRequest, l lang
 			}
 		}
 	}
+	selectedPlace := placeFromMachines(st.Provider, selectedMachine, pairBrowser, machines, a.browser)
 	if st.Provider == providerGemini {
-		return a.geminiPairView(ctx, r, l, st, title, host, choices, selectedMachine)
+		return a.geminiPairView(ctx, r, l, st, title, host, choices, selectedMachine, selectedPlace)
+	}
+	browserRefZh := "Persona 控制的那个浏览器（" + browserName + "，不是你平时用的其他浏览器）"
+	browserRefEn := "the browser Persona controls (" + browserName + ", not another browser you use)"
+	if strings.Contains(st.Note, browserName) {
+		browserRefZh = "Persona 控制的那个浏览器（不是你平时用的其他浏览器）"
+		browserRefEn = "the browser Persona controls (not another browser you use)"
+	}
+	firstItems := []wire.Component{{Type: "text",
+		Text: l.t("在你要用的那台电脑上，打开 "+browserRefZh+"，在里面登录 ", "On the computer you will use, open "+browserRefEn+" and sign in to ") + host +
+			l.t("。登录好了再回来，选这台电脑，点「检查登录并添加」。", " in it. Then come back, choose the computer and tap Check sign-in and add.")}}
+	if st.Problem != "" {
+		firstItems = append(firstItems, liveScreenItems(l, "pair-"+st.Provider, st.Problem, selectedPlace, false)...)
 	}
 	v.Sections = []wire.Section{
-		{Title: l.t("先做这一步", "First"), Items: []wire.Component{{Type: "text",
-			Text: l.t("在你要用的那台电脑上，打开 Persona 控制的那个浏览器（"+browserName+"，不是你平时用的其他浏览器），在里面登录 ", "On the computer you will use, open the browser Persona controls ("+browserName+", not another browser you use) and sign in to ") + host +
-				l.t("。登录好了再回来，选这台电脑，点「检查登录并添加」。", " in it. Then come back, choose the computer and tap Check sign-in and add.")}}},
+		{Title: l.t("先做这一步", "First"), Items: firstItems},
 		{Footer: l.t("Persona 会在这个浏览器里另开一个专用的空间来收发消息，用的就是你在这个浏览器里的登录；密码和登录信息不会离开那台电脑。那台电脑关机或断网时，这个账号会暂时用不了。",
 			"Persona reads and writes in a space of its own inside that browser, using your sign-in there; passwords and sign-ins never leave that computer. While it is off or offline, this account cannot be used."),
 			Items: []wire.Component{
@@ -190,9 +212,33 @@ func (a *accounts) browserPairView(ctx context.Context, r *ext.UIRequest, l lang
 	return v
 }
 
+func placeFromMachines(providerName, rawChoice, pairing string, machines []browser.Machine, drv browser.Driver) place {
+	cred := parseMachineChoice(rawChoice)
+	w := place{Provider: providerName, Browser: true, MachineID: cred.MachineID, Backend: cred.Backend, Pairing: pairing}
+	if drv != nil && (drv.Name() == "ego" || cred.MachineID == "local") {
+		w.Local = true
+	}
+	for _, m := range machines {
+		if m.MachineID != cred.MachineID {
+			continue
+		}
+		if w.Backend == "" {
+			w.Backend = m.Backend
+		}
+		if m.Name != m.MachineID {
+			w.Machine = m.Name
+		}
+		w.Online = m.Online
+		w.Ready = m.Ready
+		w.Offline = !m.Online
+		break
+	}
+	return w
+}
+
 // geminiPairView draws Gemini's pairing page: pick a computer to discover every signed-in Google account in that
 // browser, then select one or more accounts (shown with their Google email) to add independently.
-func (a *accounts) geminiPairView(ctx context.Context, r *ext.UIRequest, l lang, st *pageState, title, host string, choices []wire.Choice, selectedMachine string) *wire.View {
+func (a *accounts) geminiPairView(ctx context.Context, r *ext.UIRequest, l lang, st *pageState, title, host string, choices []wire.Choice, selectedMachine string, selectedPlace place) *wire.View {
 	v := &wire.View{Title: title}
 	discovered := decodeDiscovered(st.Discovered)
 	// Always persist the sanitized, byte-bounded representation back to pageState.
@@ -206,12 +252,18 @@ func (a *accounts) geminiPairView(ctx context.Context, r *ext.UIRequest, l lang,
 			browserRefZh = "Persona 控制的那个浏览器（不是你平时用的其他浏览器）"
 			browserRefEn = "the browser Persona controls (not another browser you use)"
 		}
+		step1Items := []wire.Component{{Type: "text",
+			Text: l.t("在你要用的那台电脑上，打开"+browserRefZh+"，在里面登录一个或多个 Google 账号并打开 ",
+				"On the computer you will use, open "+browserRefEn+", sign in to one or more Google accounts and open ") + host +
+				l.t("。登录好了再回来，选这台电脑，点「查找已登录的 Google 账号」。",
+					". Then come back, choose the computer and tap Find signed-in Google accounts.")}}
+		if st.Problem != "" {
+			step1Place := selectedPlace
+			step1Place.Pairing = pairGeminiDiscover
+			step1Items = append(step1Items, liveScreenItems(l, "pair-"+st.Provider, st.Problem, step1Place, false)...)
+		}
 		v.Sections = []wire.Section{
-			{Title: l.t("先做这一步", "First"), Items: []wire.Component{{Type: "text",
-				Text: l.t("在你要用的那台电脑上，打开"+browserRefZh+"，在里面登录一个或多个 Google 账号并打开 ",
-					"On the computer you will use, open "+browserRefEn+", sign in to one or more Google accounts and open ") + host +
-					l.t("。登录好了再回来，选这台电脑，点「查找已登录的 Google 账号」。",
-						". Then come back, choose the computer and tap Find signed-in Google accounts.")}}},
+			{Title: l.t("先做这一步", "First"), Items: step1Items},
 			{Footer: l.t("同一个浏览器里登录的多个 Google 账号会被分别识别，你可以勾选要添加的一个或多个账号，各自独立收发消息、互不串号；密码和登录信息不会离开那台电脑。",
 				"Multiple Google accounts signed in to the same browser are detected separately so you can choose one or more to add; each keeps its own chats and sign-in without leaving that computer."),
 				Items: []wire.Component{
@@ -238,9 +290,10 @@ func (a *accounts) geminiPairView(ctx context.Context, r *ext.UIRequest, l lang,
 		} else {
 			unpaired = append(unpaired, wire.Choice{Value: email, Title: d.label()})
 		}
-		rowTitle := d.label()
+		rowTitle := strings.TrimSpace(d.Name)
 		rowSub := email
-		if strings.EqualFold(rowTitle, email) {
+		if rowTitle == "" || strings.EqualFold(rowTitle, email) {
+			rowTitle = email
 			rowSub = l.t("Google 账号", "Google account")
 		}
 		rows = append(rows, wire.Component{
@@ -255,6 +308,17 @@ func (a *accounts) geminiPairView(ctx context.Context, r *ext.UIRequest, l lang,
 
 	sections := []wire.Section{
 		{Title: l.t("已找到的 Google 账号", "Signed-in Google accounts"), Items: rows},
+	}
+	if st.Problem != "" {
+		step2Place := selectedPlace
+		if len(unpaired) == 0 {
+			step2Place.Pairing = pairGeminiRefind
+		} else {
+			step2Place.Pairing = pairGeminiAdd
+		}
+		if screenHelp := liveScreenItems(l, "pair-"+st.Provider, st.Problem, step2Place, false); len(screenHelp) > 0 {
+			sections[0].Items = append(sections[0].Items, screenHelp...)
+		}
 	}
 
 	if len(unpaired) == 0 {
@@ -293,8 +357,8 @@ func (a *accounts) geminiPairView(ctx context.Context, r *ext.UIRequest, l lang,
 		{Type: "field", Name: fieldGeminiAccounts, Label: l.t("选择要添加的 Google 账号", "Choose Google accounts to add"),
 			Kind: pickerKind, Choices: unpaired, Value: pickerVal, Detail: pickerDetail},
 		{Type: "field", Name: fieldName, Label: l.t("名字（可不填）", "Name (optional)"), Kind: wire.FieldKindText,
-			Detail: l.t("只选一个账号时生效；一次选多个账号会自动带上各自的姓名和邮箱，方便区分，以后也能改。",
-				"Used when adding one account; adding several at once keeps each account's own name and email so you can tell them apart.")},
+			Detail: l.t("只选一个账号时生效；一次选多个账号会自动使用各自的姓名，并在副标题显示完整邮箱，方便区分，以后也能改。",
+				"Used when adding one account; adding several at once keeps each account's own name with its full email in the subtitle.")},
 		{Type: "button", Title: l.t("添加所选账号", "Add selected"), Action: &wire.Action{ID: actBrowserPair, Submit: true}},
 		{Type: "button", Title: l.t("重新查找", "Find again"), Action: &wire.Action{ID: actBrowserDiscover, Submit: true}},
 	}
@@ -353,16 +417,27 @@ func (a *accounts) discoverGeminiAction(ctx context.Context, r *ext.UIRequest, l
 		st.Discovered = ""
 	}
 	st.Machine = rawChoice
-	found, err := browser.DiscoverGeminiAccounts(ctx, a.browser, cred.MachineID, cred.Backend)
+	discCtx, cancel := withUIBrowserTimeout(ctx)
+	var found []browser.DiscoveredAccount
+	err := a.club.WithBrowserGate(discCtx, cred.MachineID, cred.Backend, true, func() error {
+		var derr error
+		found, derr = browser.DiscoverGeminiAccounts(discCtx, a.browser, cred.MachineID, cred.Backend)
+		return derr
+	})
+	cancel()
 	if err != nil {
 		code := provider.CodeOf(err)
 		if code == provider.CodeAuthFailed || protocol.ReasonOf(err) == protocol.ReasonNotSignedIn {
 			// Signed out: clear any previously discovered list so stale accounts are not shown on screen.
 			st.Discovered = ""
+			st.Problem = provider.CodeAuthFailed
 			site, _ := browserSite(st.Provider)
 			return refuse(l.t("那台电脑上 Persona 控制的浏览器里还没登录好 ", "The browser Persona controls on that computer is not signed in to ") + siteHost(site.AppURL) +
 				l.t("：先在那个浏览器里登录 Google 账号，再回来点「查找已登录的 Google 账号」",
 					": sign in to your Google account in that browser first, then come back and tap Find signed-in Google accounts"))
+		}
+		if code == provider.CodeHumanCheck || code == provider.CodeAuthFailed {
+			st.Problem = code
 		}
 		mode := pairGeminiDiscover
 		if len(decodeDiscovered(st.Discovered)) > 0 {
@@ -462,17 +537,41 @@ func (a *accounts) pairGeminiSelection(ctx context.Context, r *ext.UIRequest, l 
 	if len(selected) == 0 {
 		return refuse(l.t("还没选 Google 账号：请先勾选至少一个要添加的账号", "No Google account chosen: select at least one account to add"))
 	}
+	// Normalize and deduplicate selected emails while keeping the user's chosen order.
+	unique := make([]string, 0, len(selected))
+	seenSel := make(map[string]bool, len(selected))
+	for _, rawEmail := range selected {
+		email := strings.ToLower(strings.TrimSpace(rawEmail))
+		if email == "" || seenSel[email] {
+			continue
+		}
+		seenSel[email] = true
+		unique = append(unique, email)
+	}
+	if len(unique) == 0 {
+		return refuse(l.t("还没选 Google 账号：请先勾选至少一个要添加的账号", "No Google account chosen: select at least one account to add"))
+	}
 	idxByEmail := map[string]int{}
 	for _, d := range discovered {
 		idxByEmail[strings.ToLower(strings.TrimSpace(d.Email))] = d.AuthUser
 	}
-	var added []protocol.Account
-	var errGroups []groupedErr
-	errIndex := map[string]int{}
-	for _, rawEmail := range selected {
-		email := strings.ToLower(strings.TrimSpace(rawEmail))
-		if email == "" {
-			continue
+	type addOutcome struct {
+		email string
+		acct  protocol.Account
+		err   error
+	}
+	// Multi-account batch add runs strictly serially (never spawning concurrent tabs against the same browser, which
+	// trips Google /sorry anti-bot checks and overloads ego lite) with AsyncSync=true so initial syncs drain
+	// asynchronously and staggered in the background. A total deadline budget keeps the action safely inside Persona
+	// Hub's 20s ui.action timeout; any remaining accounts stay selectable for one more tap.
+	asyncSync := len(unique) > 1
+	batchDeadline := time.Now().Add(uiBatchPairBudget)
+	results := make([]addOutcome, 0, len(unique))
+	deferred := 0
+	for i, email := range unique {
+		if i > 0 && uiBatchPairBudget > 0 && time.Until(batchDeadline) < uiBatchPairMinRemain {
+			deferred = len(unique) - i
+			break
 		}
 		cred := browser.Credential{
 			MachineID:    baseCred.MachineID,
@@ -484,7 +583,7 @@ func (a *accounts) pairGeminiSelection(ctx context.Context, r *ext.UIRequest, l 
 			cred.AuthUser = &v
 		}
 		name := ""
-		if len(selected) == 1 {
+		if len(unique) == 1 {
 			name = customName
 		}
 		var acct protocol.Account
@@ -492,33 +591,75 @@ func (a *accounts) pairGeminiSelection(ctx context.Context, r *ext.UIRequest, l 
 			Provider:    st.Provider,
 			Credential:  browser.EncodeCredential(cred),
 			DisplayName: name,
+			AsyncSync:   asyncSync,
 		}
-		if err := call(ctx, a.club, protocol.MethodClubAccountsAdd, p, &acct); err != nil {
-			msg := reason(l, explain(l, err, a.pairPlaceMode(ctx, st.Provider, rawChoice, pairGeminiAdd)), "")
+		callCtx := ctx
+		var cancel context.CancelFunc
+		if uiBatchPairBudget > 0 {
+			remain := time.Until(batchDeadline)
+			if remain <= 0 {
+				deferred = len(unique) - i
+				break
+			}
+			callCtx, cancel = context.WithTimeout(ctx, remain)
+		}
+		err := call(callCtx, a.club, protocol.MethodClubAccountsAdd, p, &acct)
+		if cancel != nil {
+			cancel()
+		}
+		results = append(results, addOutcome{email: email, acct: acct, err: err})
+	}
+
+	var added []protocol.Account
+	var errGroups []groupedErr
+	errIndex := map[string]int{}
+	var pairPlace place
+	pairPlaceLoaded := false
+	for _, res := range results {
+		if res.err != nil {
+			if !pairPlaceLoaded {
+				pairPlace = a.pairPlaceMode(ctx, st.Provider, rawChoice, pairGeminiAdd)
+				pairPlaceLoaded = true
+			}
+			if why := protocol.ReasonOf(res.err); why == provider.CodeHumanCheck || why == provider.CodeAuthFailed {
+				if st.Problem == "" || why == provider.CodeHumanCheck {
+					st.Problem = why
+				}
+			}
+			msg := reason(l, explain(l, res.err, pairPlace), "")
 			if gi, ok := errIndex[msg]; ok {
-				errGroups[gi].emails = append(errGroups[gi].emails, email)
+				errGroups[gi].emails = append(errGroups[gi].emails, res.email)
 			} else {
 				errIndex[msg] = len(errGroups)
-				errGroups = append(errGroups, groupedErr{msg: msg, emails: []string{email}})
+				errGroups = append(errGroups, groupedErr{msg: msg, emails: []string{res.email}})
 			}
 			continue
 		}
-		added = append(added, acct)
+		added = append(added, res.acct)
 	}
 	st.Machine = rawChoice
 	if len(added) == 0 {
+		if len(errGroups) == 0 && deferred > 0 {
+			return refuse(l.t("电脑上的浏览器刚才正忙或响应超时，这次还没来得及添加所选账号；请稍等几秒再点「添加所选账号」",
+				"The browser on that computer was busy or timed out before adding the selected accounts; wait a few seconds and tap Add selected again"))
+		}
 		return refuse(formatGroupedErrors(l, errGroups))
 	}
-	if len(added) == 1 && len(errGroups) == 0 {
+	if len(added) == 1 && len(errGroups) == 0 && deferred == 0 {
 		return a.added(ctx, r, added[0]), nil
 	}
 	var namesList []string
 	for _, acct := range added {
 		namesList = append(namesList, accountTitleWithEmail(l, acct))
 	}
-	note := l.t(fmt.Sprintf("已添加 %d 个账号：%s", len(added), strings.Join(namesList, "、")),
-		fmt.Sprintf("Added %s: %s", plural(len(added), "account"), strings.Join(namesList, ", ")))
+	note := l.t(fmt.Sprintf("已添加 %d 个账号：%s。对话正在后台错峰同步，稍后可在「Agents」页看到", len(added), strings.Join(namesList, "、")),
+		fmt.Sprintf("Added %s: %s. Chats are syncing staggered in the background and will appear on Agents shortly", plural(len(added), "account"), strings.Join(namesList, ", ")))
 	st.NoteTone = wire.TonePositive
+	if deferred > 0 {
+		note += l.t(fmt.Sprintf("；还有 %d 个所选账号未及处理，再点一次「添加所选账号」即可继续添加", deferred),
+			fmt.Sprintf("; %s left to add—tap Add selected once more to continue", plural(deferred, "selected account")))
+		st.NoteTone = wire.ToneCaution
+	}
 	if len(errGroups) > 0 {
 		note += l.t("；以下未能添加：", "; could not add: ") + formatGroupedErrors(l, errGroups)
 		st.NoteTone = wire.ToneCaution
@@ -558,7 +699,10 @@ func (a *accounts) pairBrowserAccount(ctx context.Context, providerName, rawChoi
 		Credential:  browser.EncodeCredential(cred),
 		DisplayName: strings.TrimSpace(displayName),
 	}
-	if err := call(ctx, a.club, protocol.MethodClubAccountsAdd, p, &acct); err != nil {
+	pairCtx, cancel := withUIBrowserTimeout(ctx)
+	err := call(pairCtx, a.club, protocol.MethodClubAccountsAdd, p, &acct)
+	cancel()
+	if err != nil {
 		return protocol.Account{}, err
 	}
 	return acct, nil

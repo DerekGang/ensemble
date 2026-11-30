@@ -335,3 +335,228 @@ func TestGenericSiteListHasNoReadTime(t *testing.T) {
 		}
 	}
 }
+
+func TestAdapterOpenForUser(t *testing.T) {
+	ctx := context.Background()
+	var got RunRequest
+	drv := &fakeDriver{name: "persona-hub", answer: func(req RunRequest) (RunResult, error) {
+		got = req
+		return RunResult{Backend: "ego", Output: `{"value":{"opened":true}}`}, nil
+	}}
+	// Multi-account Gemini opens its exact /u/<n>/app URL in its per-account slot and brings the tab to front without
+	// closing/recycling the task space.
+	idx := 2
+	gemCred := EncodeCredential(Credential{MachineID: "mac-1", Backend: "ego", AccountEmail: "work@example.com", AuthUser: &idx})
+	gem := New(SiteGeminiTasks, drv)
+	if err := gem.OpenForUser(ctx, gemCred); err != nil {
+		t.Fatalf("gemini OpenForUser: %v", err)
+	}
+	if got.MachineID != "mac-1" || got.Backend != "ego" || !strings.HasPrefix(got.Slot, "pac-gemini-") {
+		t.Fatalf("gemini OpenForUser req = %+v", got)
+	}
+	if !strings.Contains(got.Script, "https://gemini.google.com/u/2/app") || !strings.Contains(got.Script, "bringToFront") || strings.Contains(got.Script, "task.finish") {
+		t.Fatalf("gemini OpenForUser script unexpected: %s", got.Script)
+	}
+
+	// Non-Gemini browser site (ChatGPT Dots) opens its AppURL in its slot.
+	dotsCred := EncodeCredential(Credential{MachineID: "mac-2", Backend: "ego"})
+	dots := New(SiteDots, drv)
+	if err := dots.OpenForUser(ctx, dotsCred); err != nil {
+		t.Fatalf("dots OpenForUser: %v", err)
+	}
+	if got.MachineID != "mac-2" || got.Slot != SiteDots.Slot || !strings.Contains(got.Script, "https://chatgpt.com/") {
+		t.Fatalf("dots OpenForUser req = %+v", got)
+	}
+
+	// OpenForUser coordinates via the adapter's tab lease so it waits for an in-flight Send on the same slot instead
+	// of navigating away mid-send, and never injects task.finish.
+	sendStarted := make(chan struct{})
+	releaseSend := make(chan struct{})
+	openStarted := make(chan struct{})
+	openDone := make(chan error, 1)
+	coordDrv := &fakeDriver{name: "persona-hub", answer: func(req RunRequest) (RunResult, error) {
+		if strings.Contains(req.Script, "bringToFront") {
+			close(openStarted)
+			return RunResult{Backend: "ego", Output: `{"value":{"opened":true}}`}, nil
+		}
+		close(sendStarted)
+		<-releaseSend
+		return RunResult{Backend: "ego", Output: `{"value":{"sent":true}}`}, nil
+	}}
+	coord := New(genericSite, coordDrv)
+	coordCred := EncodeCredential(Credential{MachineID: "mac-3", Backend: "ego"})
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := coord.Send(ctx, coordCred, provider.SessionRef{ExternalID: "main"}, provider.Outgoing{Text: "hi"}, provider.SendContext{})
+		sendDone <- err
+	}()
+	<-sendStarted
+	go func() { openDone <- coord.OpenForUser(ctx, coordCred) }()
+	select {
+	case <-openStarted:
+		close(releaseSend)
+		t.Fatal("OpenForUser ran concurrently with an in-flight Send on the same slot")
+	case <-time.After(60 * time.Millisecond):
+	}
+	close(releaseSend)
+	if err := <-sendDone; err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	if err := <-openDone; err != nil {
+		t.Fatalf("OpenForUser failed after Send released lease: %v", err)
+	}
+}
+
+func TestDriverErrorClassificationAndCleanGeminiAlias(t *testing.T) {
+	ctx := context.Background()
+	cred := EncodeCredential(Credential{MachineID: "mac-1", Backend: "ego"})
+
+	for _, tc := range []struct {
+		name     string
+		runErr   error
+		resErr   string
+		wantCode string
+	}{
+		{"deadline exceeded", context.DeadlineExceeded, "", provider.CodeBrowserBusy},
+		{"rpc timed out", errors.New("rpc call timed out after 15s"), "", provider.CodeBrowserBusy},
+		{"zh node timeout", errors.New("超时（45s）"), "", provider.CodeBrowserBusy},
+		{"browser busy", errors.New("browser is busy"), "", provider.CodeBrowserBusy},
+		{"script timeout in res.Error", nil, "page.goto: Timeout 15000ms exceeded", provider.CodeBrowserBusy},
+		{"ego-browser no result", errors.New("ego-browser 没有给出结果"), "", provider.CodeUpstreamError},
+		{"ego-browser runtime error", errors.New("ego-browser：TypeError: boom"), "", provider.CodeUpstreamError},
+		{"browser_failed rpc", errors.New("browser_failed: script crashed"), "", provider.CodeUpstreamError},
+		{"machine offline", errors.New("machine is offline"), "", provider.CodeNetworkError},
+		{"browser_unavailable offline", errors.New("browser_unavailable: machine is offline"), "", provider.CodeNetworkError},
+		{"connection refused", errors.New("dial tcp 127.0.0.1:1: connection refused"), "", provider.CodeNetworkError},
+		{"dial tcp io timeout", errors.New("dial tcp 10.0.0.2:443: i/o timeout"), "", provider.CodeNetworkError},
+		{"network unreachable", errors.New("network is unreachable (timed out)"), "", provider.CodeNetworkError},
+		{"generic script error", nil, "ReferenceError: foo is not defined", provider.CodeUpstreamError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(SiteGeminiTasks, &fakeDriver{name: "persona-hub", answer: func(RunRequest) (RunResult, error) {
+				if tc.runErr != nil {
+					return RunResult{}, tc.runErr
+				}
+				return RunResult{Backend: "ego", Error: tc.resErr}, nil
+			}})
+			_, err := a.Verify(ctx, cred)
+			if got := provider.CodeOf(err); got != tc.wantCode {
+				t.Fatalf("Verify(%s) code = %q, want %q (err=%v)", tc.name, got, tc.wantCode, err)
+			}
+		})
+	}
+
+	// Waiting on a held tab lease with an expired ctx classifies as CodeBrowserBusy (not offline NETWORK_ERROR).
+	releaseSend := make(chan struct{})
+	sendStarted := make(chan struct{})
+	aBusy := New(SiteMuse, &fakeDriver{name: "persona-hub", answer: func(RunRequest) (RunResult, error) {
+		close(sendStarted)
+		<-releaseSend
+		return hubOutput(t, map[string]any{"sent": true}), nil
+	}})
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := aBusy.Send(ctx, cred, provider.SessionRef{ExternalID: "main"}, provider.Outgoing{Text: "hi"}, provider.SendContext{})
+		sendDone <- err
+	}()
+	<-sendStarted
+	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	err := aBusy.OpenForUser(shortCtx, cred)
+	cancel()
+	close(releaseSend)
+	<-sendDone
+	if got := provider.CodeOf(err); got != provider.CodeBrowserBusy {
+		t.Fatalf("OpenForUser tab lease timeout code = %q, want %q", got, provider.CodeBrowserBusy)
+	}
+
+	// geminiAccountAlias stays clean (no parenthesized email) and falls back to email when name is blank or bare brand.
+	for _, tc := range []struct{ name, email, want string }{
+		{"Rowan", "rowan@example.com", "Rowan"},
+		{"Ada Lovelace", "ADA@Example.com", "Ada Lovelace"},
+		{"", "solo@example.com", "solo@example.com"},
+		{"Gemini", "brand@example.com", "brand@example.com"},
+		{"rowan@example.com", "rowan@example.com", "rowan@example.com"},
+	} {
+		if got := geminiAccountAlias(tc.name, tc.email); got != tc.want {
+			t.Errorf("geminiAccountAlias(%q, %q) = %q, want %q", tc.name, tc.email, got, tc.want)
+		}
+	}
+}
+
+func TestSlotAutoRotatesOnWedgedEgoBrowserNoResult(t *testing.T) {
+	ctx := context.Background()
+	auth1 := 1
+	cred := EncodeCredential(Credential{MachineID: "mac-1", Backend: "ego", AccountEmail: "rowan@example.com", AuthUser: &auth1})
+
+	// 1. Read (Verify) hitting "ego-browser 没有给出结果" on base slot rotates to -r1 and recovers in the same call.
+	var seenSlots []string
+	a := New(SiteGeminiTasks, &fakeDriver{name: "persona-hub", answer: func(req RunRequest) (RunResult, error) {
+		seenSlots = append(seenSlots, req.Slot)
+		if !strings.HasSuffix(req.Slot, "-r1") {
+			return RunResult{}, errors.New("ego-browser 没有给出结果")
+		}
+		return hubOutput(t, map[string]any{"email": "rowan@example.com", "name": "Rowan", "tasks": 0, "authUser": 1}), nil
+	}})
+	acct, err := a.Verify(ctx, cred)
+	if err != nil || acct.ExternalAccountID != "gemini:rowan@example.com" || acct.Alias != "Rowan" {
+		t.Fatalf("Verify after slot rotation = %+v, %v (slots=%v)", acct, err, seenSlots)
+	}
+	if len(seenSlots) != 2 || !strings.HasSuffix(seenSlots[1], "-r1") || seenSlots[0]+"-r1" != seenSlots[1] {
+		t.Fatalf("expected base -> -r1 slot rotation, got %v", seenSlots)
+	}
+	// Subsequent calls stay on the recovered -r1 slot directly without hitting the wedged base slot again.
+	if _, err := a.Verify(ctx, cred); err != nil {
+		t.Fatalf("second Verify on recovered slot: %v", err)
+	}
+	if len(seenSlots) != 3 || seenSlots[2] != seenSlots[1] {
+		t.Fatalf("expected third call to reuse %q, got %v", seenSlots[1], seenSlots)
+	}
+
+	// 2. Write (Send) hitting "ego-browser 没有给出结果" does NOT auto-retry (never double-sends), classifies as
+	// CodeUpstreamError (never falsely CodeNetworkError), and rotates the slot so the next call lands on a clean slot.
+	var sendSlots []string
+	aSend := New(SiteMuse, &fakeDriver{name: "persona-hub", answer: func(req RunRequest) (RunResult, error) {
+		sendSlots = append(sendSlots, req.Slot)
+		if req.Slot == "pac-muse" {
+			return RunResult{}, errors.New("ego-browser 没有给出结果")
+		}
+		return hubOutput(t, map[string]any{"opened": true}), nil
+	}})
+	museCred := EncodeCredential(Credential{MachineID: "mac-1", Backend: "ego"})
+	res, err := aSend.Send(ctx, museCred, provider.SessionRef{ExternalID: "main"}, provider.Outgoing{Text: "hi"}, provider.SendContext{})
+	gotCode := provider.CodeOf(err)
+	if err == nil && res.Status == provider.Unconfirmed {
+		gotCode = res.Error
+	}
+	if gotCode != provider.CodeUpstreamError {
+		t.Fatalf("Send no-result error code = %q, want %q (res=%+v, err=%v)", gotCode, provider.CodeUpstreamError, res, err)
+	}
+	if len(sendSlots) != 1 || sendSlots[0] != "pac-muse" {
+		t.Fatalf("Send must not auto-retry on write, got slots=%v", sendSlots)
+	}
+	// Next call (OpenForUser) lands directly on rotated pac-muse-r1 and succeeds.
+	if err := aSend.OpenForUser(ctx, museCred); err != nil {
+		t.Fatalf("OpenForUser after Send slot rotation: %v", err)
+	}
+	if len(sendSlots) != 2 || sendSlots[1] != "pac-muse-r1" {
+		t.Fatalf("expected OpenForUser on pac-muse-r1, got %v", sendSlots)
+	}
+
+	// 3. DiscoverGeminiAccounts recovers if pac-gemini-probe returns "ego-browser 没有给出结果".
+	var probeSlots []string
+	found, err := DiscoverGeminiAccounts(ctx, &fakeDriver{name: "persona-hub", answer: func(req RunRequest) (RunResult, error) {
+		probeSlots = append(probeSlots, req.Slot)
+		if req.Slot == geminiProbeSlot {
+			return RunResult{}, errors.New("ego-browser 没有给出结果")
+		}
+		return hubOutput(t, map[string]any{"accounts": []map[string]any{
+			{"email": "rowan@example.com", "name": "Rowan", "auth_user": 0},
+		}}), nil
+	}}, "mac-1", "ego")
+	if err != nil || len(found) != 1 || found[0].Email != "rowan@example.com" {
+		t.Fatalf("DiscoverGeminiAccounts rotation = %+v, %v (slots=%v)", found, err, probeSlots)
+	}
+	if len(probeSlots) != 2 || probeSlots[0] != geminiProbeSlot || probeSlots[1] != geminiProbeSlot+"-r1" {
+		t.Fatalf("expected probe rotation, got %v", probeSlots)
+	}
+}

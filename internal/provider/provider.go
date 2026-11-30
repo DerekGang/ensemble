@@ -422,7 +422,10 @@ const (
 
 // More codes the adapters use.
 const (
-	CodeNetworkError  = "NETWORK_ERROR"
+	CodeNetworkError = "NETWORK_ERROR"
+	// CodeBrowserBusy: the bound computer is reachable, but its browser channel or script execution was busy or timed
+	// out before answering (distinct from the computer being offline or unreachable).
+	CodeBrowserBusy   = "BROWSER_BUSY"
 	CodeUpstreamError = "UPSTREAM_ERROR"
 	CodeRequestFailed = "REQUEST_FAILED"
 	// CodeHumanCheck: the site put a human verification (Google's "unusual traffic" page, a reCAPTCHA, Cloudflare's
@@ -446,6 +449,13 @@ const (
 // credential names, and the browser backend on it. Neither is a secret; "" when the credential names none.
 type MachineBound interface {
 	Machine(credential string) (machineID, backend string)
+}
+
+// BrowserOpener is an optional capability of a browser-backed provider that opens the service's page in the account's
+// browser tab space on its bound computer and brings it to front so the user can complete a human check or sign-in via
+// Live Screen.
+type BrowserOpener interface {
+	OpenForUser(ctx context.Context, credential string) error
 }
 
 // Error is a provider's refusal or failure. Code is safe to show and log; it never carries a credential or a

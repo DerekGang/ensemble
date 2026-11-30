@@ -43,9 +43,14 @@ type Space struct {
 	vault vault.Vault
 
 	mu             sync.Mutex
+	addMu          sync.Mutex
+	asyncSyncMu    sync.Mutex
+	asyncSyncQueue []string
+	asyncSyncBusy  bool
 	sshMu          sync.Mutex
 	modelsMu       sync.Mutex
 	syncing        map[string]*flight[struct{}]
+	bgSyncing      map[string]bool
 	refreshing     map[string]*flight[string]
 	fetchedAt      map[string]int64
 	readAt         map[string]int64 // when a sync last read each session's messages (fetchedAt also counts failed reads)
@@ -63,7 +68,7 @@ type Space struct {
 
 func newSpace(name string, c *Club, st store.Store, v vault.Vault) *Space {
 	return &Space{name: name, club: c, store: st, vault: v, syncing: map[string]*flight[struct{}]{},
-		refreshing: map[string]*flight[string]{}, fetchedAt: map[string]int64{}, readAt: map[string]int64{}, watching: map[string]context.CancelFunc{},
+		bgSyncing: map[string]bool{}, refreshing: map[string]*flight[string]{}, fetchedAt: map[string]int64{}, readAt: map[string]int64{}, watching: map[string]context.CancelFunc{},
 		live: map[string]*liveEntry{}, logins: map[string]*login{}, quota: map[string]*quotaState{},
 		quotaCheckedAt: map[string]int64{}}
 }
@@ -77,11 +82,23 @@ type flight[T any] struct {
 
 // join runs f once per key at a time: a second caller waits for the running one and gets its answer.
 func join[T any](mu *sync.Mutex, m map[string]*flight[T], key string, f func() (T, error)) (T, error) {
+	v, _, err := joinCtx(context.Background(), mu, m, key, f)
+	return v, err
+}
+
+// joinCtx is join with context cancellation while waiting on an already-running flight, and reports whether this
+// caller joined an existing flight rather than starting a fresh one.
+func joinCtx[T any](ctx context.Context, mu *sync.Mutex, m map[string]*flight[T], key string, f func() (T, error)) (T, bool, error) {
 	mu.Lock()
 	if running := m[key]; running != nil {
 		mu.Unlock()
-		<-running.done
-		return running.val, running.err
+		select {
+		case <-running.done:
+			return running.val, true, running.err
+		case <-ctx.Done():
+			var zero T
+			return zero, true, ctx.Err()
+		}
 	}
 	fl := &flight[T]{done: make(chan struct{})}
 	m[key] = fl
@@ -91,7 +108,7 @@ func join[T any](mu *sync.Mutex, m map[string]*flight[T], key string, f func() (
 	delete(m, key)
 	mu.Unlock()
 	close(fl.done)
-	return fl.val, fl.err
+	return fl.val, false, fl.err
 }
 
 // Name is the space's name.
@@ -529,11 +546,20 @@ func (s *Space) attempt(ctx context.Context, row store.Outbox, sess store.Sessio
 	}
 	ref := provider.SessionRef{ExternalID: sess.ExternalID, Ref: sess.Ref}
 	msg := provider.Outgoing{ClientID: row.ClientID, Text: row.Text, Model: model}
-	res, err := adapter.Send(ctx, cred, ref, msg, sc)
+	var res provider.SendResult
+	err = s.withBrowserOp(ctx, adapter, cred, sess.AccountID, true, func() error {
+		var serr error
+		res, serr = adapter.Send(ctx, cred, ref, msg, sc)
+		return serr
+	})
 	if provider.CodeOf(err) == provider.CodeAuthFailed {
 		// A refused credential never reached the agent: one retry with a fresh one, same client id.
 		if fresh := s.refresh(ctx, sess.AccountID, adapter, cred); fresh != "" {
-			res, err = adapter.Send(ctx, fresh, ref, msg, sc)
+			err = s.withBrowserOp(ctx, adapter, fresh, sess.AccountID, true, func() error {
+				var serr error
+				res, serr = adapter.Send(ctx, fresh, ref, msg, sc)
+				return serr
+			})
 		}
 	}
 	s.observe(sess.AccountID, err)
@@ -864,6 +890,9 @@ func verifyError(err error) error {
 		}
 		return protocol.Invalid("the provider refused the credential: " + code).Because(code)
 	}
+	if code := provider.CodeOf(err); code == provider.CodeBrowserBusy {
+		return protocol.Failure(code, "browser is busy or timed out").Because(code)
+	}
 	return protocol.Failure("SYNC_FAILED", "verify failed")
 }
 
@@ -913,7 +942,7 @@ func nameSource(ownerName string) string {
 // version saved is replaced by the brand and the alias Verify reads now; a "<Brand> · x" is club's (and rewritten in
 // today's form) only while x is the alias Verify reports, else the owner's. A failed Verify leaves it for the next
 // sync.
-func (s *Space) settleName(ctx context.Context, id string) {
+func (s *Space) settleName(ctx context.Context, id string, high bool) {
 	a, ok, err := s.store.Account(ctx, id)
 	if err != nil || !ok || a.NameSource != names.SourceLegacy || a.Status != protocol.AccountActive || a.LastError != "" {
 		return
@@ -928,12 +957,17 @@ func (s *Space) settleName(ctx context.Context, id string) {
 		if !ok || err != nil || !found {
 			return
 		}
-		remote, err := adapter.Verify(ctx, cred)
+		var remote provider.RemoteAccount
+		err = s.withBrowserOp(ctx, adapter, cred, id, high, func() error {
+			var verr error
+			remote, verr = adapter.Verify(ctx, cred)
+			return verr
+		})
 		if err != nil {
 			return
 		}
 		alias := aliasOf(ctx, a.Provider, adapter, cred, remote)
-		if x, ok := names.LegacyAlias(a.Provider, a.DisplayName); ok && x != alias {
+		if x, ok := names.LegacyAlias(a.Provider, a.DisplayName); ok && x != alias && !strings.EqualFold(names.Short(a.Provider, x), alias) {
 			// "<Brand> · x" with an x the provider does not report: the owner edited it. Kept exactly.
 			owner := names.SourceOwner
 			patch.NameSource = &owner
@@ -967,7 +1001,12 @@ func (s *Space) AddAccount(ctx context.Context, p protocol.AddAccountParams) (pr
 	if err != nil {
 		return protocol.Account{}, err
 	}
-	remote, err := adapter.Verify(ctx, cred)
+	var remote provider.RemoteAccount
+	err = s.withBrowserOp(ctx, adapter, cred, "add", true, func() error {
+		var verr error
+		remote, verr = adapter.Verify(ctx, cred)
+		return verr
+	})
 	s.observe("", err)
 	if err != nil {
 		return protocol.Account{}, verifyError(err)
@@ -976,18 +1015,22 @@ func (s *Space) AddAccount(ctx context.Context, p protocol.AddAccountParams) (pr
 	if name == "" {
 		alias = aliasOf(ctx, p.Provider, adapter, cred, remote)
 	}
+	s.addMu.Lock()
 	existing, err := s.store.ListAccounts(ctx)
 	if err != nil {
+		s.addMu.Unlock()
 		return protocol.Account{}, err
 	}
 	for _, a := range existing {
 		if a.Provider == p.Provider && remote.ExternalAccountID != "" && a.ExternalAccountID == remote.ExternalAccountID {
+			s.addMu.Unlock()
 			return protocol.Account{}, protocol.Conflict("this account is already paired as " + a.AccountID).
 				Because(protocol.ReasonAlreadyPaired)
 		}
 	}
 	id := NewAccountID()
 	if err := s.vault.Put(ctx, id, cred); err != nil {
+		s.addMu.Unlock()
 		return protocol.Account{}, err
 	}
 	now := s.now()
@@ -995,12 +1038,51 @@ func (s *Space) AddAccount(ctx context.Context, p protocol.AddAccountParams) (pr
 		NameSource: nameSource(name), ExternalAccountID: remote.ExternalAccountID, Status: protocol.AccountActive,
 		AssistantControl: string(DefaultControl), CreatedAt: now, UpdatedAt: now}); err != nil {
 		_ = s.vault.Delete(ctx, id)
+		s.addMu.Unlock()
 		return protocol.Account{}, err
 	}
+	s.addMu.Unlock()
 	s.noteQuota(id, remote.Quota)
-	s.sync(ctx, id, "")
+	if p.AsyncSync {
+		s.enqueueAsyncSync(id)
+	} else {
+		_, _ = s.syncAccount(ctx, id, "", false, true)
+	}
 	s.notify(nil)
-	return s.Account(ctx, id)
+	// Read back the newly persisted account using a fresh short timeout so an expired caller ctx after InsertAccount
+	// (e.g. a slow synchronous initial sync) never returns a false pairing failure when the account is already saved.
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return s.Account(readCtx, id)
+}
+
+// enqueueAsyncSync queues an account's initial background sync and drains queued accounts sequentially (one at a time
+// per space, plus per-machine browser staggering in browserGates) after AsyncInitialSyncDelay so multi-account batch
+// pairing never launches a concurrent sync storm.
+func (s *Space) enqueueAsyncSync(id string) {
+	s.asyncSyncMu.Lock()
+	s.asyncSyncQueue = append(s.asyncSyncQueue, id)
+	if s.asyncSyncBusy {
+		s.asyncSyncMu.Unlock()
+		return
+	}
+	s.asyncSyncBusy = true
+	s.asyncSyncMu.Unlock()
+	s.club.after(s.club.asyncInitialSyncDelay(), func() {
+		for {
+			s.asyncSyncMu.Lock()
+			if len(s.asyncSyncQueue) == 0 || s.club.ctx.Err() != nil {
+				s.asyncSyncQueue = nil
+				s.asyncSyncBusy = false
+				s.asyncSyncMu.Unlock()
+				return
+			}
+			nextID := s.asyncSyncQueue[0]
+			s.asyncSyncQueue = s.asyncSyncQueue[1:]
+			s.asyncSyncMu.Unlock()
+			s.sync(s.club.ctx, nextID, "")
+		}
+	})
 }
 
 // Account is one account's view.

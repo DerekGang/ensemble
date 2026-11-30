@@ -25,6 +25,55 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.17 adds
+
+- **Live Screen guidance and one-tap verification page launch for browser blocks.** When a browser-backed account
+  (Gemini, ChatGPT Dots, Claude Duet, Muse) is blocked by a human verification (`HUMAN_CHECK_REQUIRED` / CAPTCHA) or
+  signed-out state (`AUTH_FAILED`) on a bound remote computer, the account detail page, the Home page's "Needs you"
+  next-step row, and failed browser pairing views now display the bound computer's Live Screen status (`Online` /
+  `Offline`, naming the computer by display name only) and exact Persona navigation path (**Machines › `<computer>` ›
+  View Screen**). When that computer is online, the account detail page also provides a one-tap **Open check page on
+  `<computer>`** / **Open sign-in page on `<computer>`** button that navigates and focuses the service's page (including
+  the account's exact `/u/<n>/app` tab for multi-account Gemini) in that computer's browser without recycling the tab,
+  so the verification page is ready as soon as you enter Live Screen.
+  - *Persona extension UI protocol note:* Persona's current extension UI validator (`wire.CheckView`,
+    `extmgr.checkOpenURL`, iOS `ExtensionViewModel.opens`, Web `extension-ui.ts`) restricts `LinkComponent` and
+    `ActionResult.open_url` to `https://`, `persona://settings/extensions/<own-id>`, and `inbox_item` source URLs, and
+    rejects `/screen/<machine_id>` and `persona://screen/<machine_id>` with HTTP 502. Ensemble never emits unsupported
+    screen URLs so every view stays valid across iOS and Web.
+- **Fix Gemini multi-account pairing failing with "The extension returned a view this app cannot display" (`HTTP 502`).**
+  Previously, selecting multiple discovered Google accounts (e.g. 2–5 accounts) and tapping **Add selected** ran
+  `Verify` and a full synchronous initial sync (`ListSessions` + `ListMessages` + `ListModels`) sequentially for every
+  account, easily exceeding Persona Hub's 20-second `ui.action` timeout (`502 plugin_failed` → localized as
+  `扩展返回的界面无法显示`) while the uncancelled goroutine continued inserting accounts into SQLite. Multi-account
+  batch pairing now verifies selected accounts strictly serially (with a 15s UI deadline budget and a single
+  lightweight `MaZiqc` check per account), runs initial syncs asynchronously (`async_sync: true`) in the background,
+  deduplicates selections, guards concurrent account inserts, and enforces `wire.StateMost` (16 KiB) and
+  `wire.StringMost` (2000-rune) bounds on page state and notice rows.
+- **Per-machine browser serialization, cross-account staggering, and interactive-first priority.** Browser-backed
+  accounts sharing the same computer's browser (especially multiple Gemini accounts on one Mac) now pass through a
+  per-machine priority scheduler (`browserGates`): background polling syncs, quota reads, and model refreshes run
+  strictly one account at a time with a 10-second cross-account stagger gap to prevent concurrent tab bursts against
+  `ego lite` and Google `/sorry` anti-bot challenges. User-initiated interactive actions (**Check again**, **Sync
+  now**, **Refresh models**, sending messages, starting tasks, opening verification pages) preempt queued background
+  syncs without waiting on background stagger, avoid redundant double-syncs on idle accounts, and enforce a 15-second
+  UI budget so taps always return an explicit View and Toast.
+- **Accurate browser error classification & self-healing task-space recovery (`BROWSER_BUSY` / slot rotation).**
+  Browser script timeouts and busy tab/channel waits now classify as `BROWSER_BUSY`, while `ego-browser` execution
+  failures on a reachable computer (such as `"ego-browser 没有给出结果"`) classify as `UPSTREAM_ERROR` rather than
+  `NETWORK_ERROR`, and when `browser.machines` confirms the bound computer is online the UI never falsely reports that
+  the computer is unreachable. When a persisted `ego-browser` task space becomes wedged or orphaned and returns no
+  result, Ensemble automatically rotates the slot (`<slot>-r<n>`, within Persona's 32-character slot rule) and retries
+  safe read/open operations once on the fresh task space while preserving cookies and origin-wide `localStorage` (and
+  rotates without auto-retrying on writes to preserve no-double-send safety). All generated browser scripts are
+  syntax-checked against Persona's strict `AsyncFunction` wrapper via `node` in unit tests.
+- **Unified clean account list titles with full emails in subtitles.** Gemini accounts now display concise titles
+  (`Gemini · <Name>`, numbered `(1)` / `(2)` when names collide, without appending `(<email>)` into the title) and show
+  the full Google email cleanly in list subtitles and the detail page's **Email** row—including existing accounts
+  stored with `Name (email)` from `0.7.15`/`0.7.16`.
+
+No new permissions or configuration fields are added.
+
 ## What 0.7.16 adds
 
 - **Grok Bot's official round icon.** Grok Bot's default avatar (`internal/names/tiles/grok_bot.png`, regenerated by

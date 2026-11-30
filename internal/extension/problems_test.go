@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -267,9 +268,9 @@ func TestGeminiHumanCheckAtSyncAndRecovery(t *testing.T) {
 	if res := act(t, g.h, pageState{Page: pageAccount, Account: id}, actRecheck, nil); !strings.HasPrefix(res.Toast, "检查过了，还没好。Google 怀疑") {
 		t.Errorf("recheck while blocked: %s", res.Toast)
 	}
-	// Still failing, it asks once more with a sync of its own (the first may have joined one already running).
-	if g.runs-before != 2 {
-		t.Errorf("recheck while blocked ran %d browser scripts, want 2", g.runs-before)
+	// No sync was in flight when the user tapped, so recheck runs 1 fresh high-priority sync instead of wasting 2x time.
+	if g.runs-before != 1 {
+		t.Errorf("recheck while idle & blocked ran %d browser scripts, want 1", g.runs-before)
 	}
 	g.mode = "ok"
 	res := act(t, g.h, pageState{Page: pageAccount, Account: id}, actRecheck, nil)
@@ -486,4 +487,247 @@ func TestLocalBrowserMissingAndUnknownCode(t *testing.T) {
 			t.Errorf("unknown code: %+v", p)
 		}
 	}
+}
+
+// Browser-backed accounts blocked by human verification or signed-out status show Live Screen guidance and (when the
+// bound computer is online) a one-tap button that opens and focuses the site in that computer's browser. No raw
+// machine_id or unsupported open_url (/screen/..., persona://screen/...) is ever emitted.
+func TestBrowserLiveScreenEntryAndOpenAction(t *testing.T) {
+	g := startGeminiHub(t)
+	id, _ := g.paired(t)
+
+	for _, mode := range []string{"human", "auth"} {
+		t.Run(mode, func(t *testing.T) {
+			g.mode = mode
+			act(t, g.h, pageState{Page: pageAccount, Account: id}, actSync, nil)
+
+			for _, loc := range []string{"zh-Hans", "en"} {
+				for _, uiVer := range []int{1, 3, 5, 6, 11} {
+					_, v := renderRaw(t, g.h, HomeUI, wire.PlacementNavPage, loc, uiVer, pageState{Page: pageAccount, Account: id})
+					if loc == "zh-Hans" {
+						noJargon(t, "account live screen "+mode, v)
+					} else {
+						infoRaw, _ := json.Marshal(v.Sections[0])
+						if hasHan(string(infoRaw)) {
+							t.Errorf("%s UI v%d info section leaked Chinese: %s", mode, uiVer, infoRaw)
+						}
+					}
+					body := text(v)
+					if strings.Contains(body, "mac-7f3a") || strings.Contains(body, "/screen/") || strings.Contains(body, "persona://screen") {
+						t.Errorf("%s %s UI v%d leaked machine id or unsupported screen URL: %s", mode, loc, uiVer, body)
+					}
+					wantRow := map[string]string{
+						"zh-Hans": map[string]string{"human": "去「" + humanMachine + "」实时屏幕完成验证", "auth": "去「" + humanMachine + "」实时屏幕重新登录"}[mode],
+						"en":      map[string]string{"human": `Open "` + humanMachine + `" Live Screen to verify`, "auth": `Open "` + humanMachine + `" Live Screen to sign in`}[mode],
+					}[loc]
+					wantBtn := map[string]string{
+						"zh-Hans": map[string]string{"human": "在「" + humanMachine + "」打开验证页", "auth": "在「" + humanMachine + "」打开登录页"}[mode],
+						"en":      map[string]string{"human": `Open check page on "` + humanMachine + `"`, "auth": `Open sign-in page on "` + humanMachine + `"`}[mode],
+					}[loc]
+					hasRow, hasBtn := false, false
+					for _, it := range v.Sections[0].Items {
+						if it.Type == "row" && it.Title == wantRow {
+							hasRow = true
+						}
+						if it.Type == "button" && it.Title == wantBtn && it.Action != nil && it.Action.ID == actOpenBrowserVerify {
+							hasBtn = true
+						}
+					}
+					if !hasRow || !hasBtn {
+						t.Errorf("%s %s UI v%d missing Live Screen row/button (%q / %q): %s", mode, loc, uiVer, wantRow, wantBtn, body)
+					}
+
+					// Home page Next-step card also names the computer and Live Screen path.
+					_, homeV := renderRaw(t, g.h, HomeUI, wire.PlacementNavPage, loc, uiVer, pageState{})
+					if loc == "zh-Hans" {
+						noJargon(t, "home live screen "+mode, homeV)
+					}
+					wantHome := map[string]string{"zh-Hans": "查看屏幕", "en": "View Screen"}[loc]
+					if !strings.Contains(text(homeV), wantHome) || !strings.Contains(text(homeV), humanMachine) {
+						t.Errorf("%s %s home next step missing %q / %q: %s", mode, loc, wantHome, humanMachine, text(homeV))
+					}
+				}
+			}
+
+			// Tapping the one-tap open button runs browser.run once, focuses the page, and returns a valid View + toast.
+			beforeRuns, beforeMachines := g.runs, g.machines
+			var rawRes json.RawMessage
+			if err := g.h.Call("ui.action", wire.UIParams{
+				Contribution: HomeUI, Placement: wire.PlacementNavPage, Size: "full", UIVersion: 11, Locale: "zh-Hans",
+				State: stateOf(pageState{Page: pageAccount, Account: id}), Action: actOpenBrowserVerify,
+			}, &rawRes); err != nil {
+				t.Fatalf("open_browser_verify %s: %v", mode, err)
+			}
+			var ar struct {
+				View    json.RawMessage `json:"view"`
+				Toast   string          `json:"toast"`
+				OpenURL string          `json:"open_url"`
+			}
+			if err := json.Unmarshal(rawRes, &ar); err != nil {
+				t.Fatal(err)
+			}
+			if ar.OpenURL != "" {
+				t.Errorf("open_browser_verify must not return an unsupported open_url, got %q", ar.OpenURL)
+			}
+			v := checkDecodedViewJSON(t, "open_browser_verify "+mode, ar.View)
+			noJargon(t, "open_browser_verify "+mode, v)
+			if g.runs-beforeRuns != 1 {
+				t.Errorf("open_browser_verify ran %d browser scripts, want 1", g.runs-beforeRuns)
+			}
+			if g.machines-beforeMachines != 1 {
+				t.Errorf("open_browser_verify looked up machines %d times, want 1", g.machines-beforeMachines)
+			}
+			if !strings.Contains(ar.Toast, humanMachine) || !strings.Contains(ar.Toast, "查看屏幕") {
+				t.Errorf("open_browser_verify toast = %q", ar.Toast)
+			}
+		})
+	}
+
+	// When the bound computer is offline, show offline status row without the open-browser button, and refuse taps.
+	g.mode = "human"
+	act(t, g.h, pageState{Page: pageAccount, Account: id}, actSync, nil)
+	g.mode = "offline"
+	for _, loc := range []string{"zh-Hans", "en"} {
+		_, v := renderRaw(t, g.h, HomeUI, wire.PlacementNavPage, loc, 11, pageState{Page: pageAccount, Account: id})
+		if loc == "zh-Hans" {
+			noJargon(t, "offline live screen", v)
+		}
+		body := text(v)
+		if strings.Contains(body, actOpenBrowserVerify) {
+			t.Errorf("offline %s should not show open_browser_verify button: %s", loc, body)
+		}
+		wantOff := map[string]string{"zh-Hans": "离线", "en": "Offline"}[loc]
+		if !strings.Contains(body, wantOff) {
+			t.Errorf("offline %s missing offline status %q: %s", loc, wantOff, body)
+		}
+	}
+	beforeRuns := g.runs
+	offRes := act(t, g.h, pageState{Page: pageAccount, Account: id}, actOpenBrowserVerify, nil)
+	if g.runs != beforeRuns || !strings.Contains(offRes.Toast, "不在线") {
+		t.Errorf("open_browser_verify while offline ran %d scripts, toast=%q", g.runs-beforeRuns, offRes.Toast)
+	}
+	noJargon(t, "offline open_browser_verify", offRes.View)
+
+	// Local standalone driver never shows remote Live Screen guidance.
+	if items := liveScreenItems("zh-Hans", "local", provider.CodeHumanCheck, place{
+		Provider: providerGemini, Browser: true, MachineID: "local", Local: true, Online: true,
+	}, true); len(items) != 0 {
+		t.Errorf("local driver should not show remote Live Screen items: %+v", items)
+	}
+	// Non-browser accounts never show Live Screen guidance.
+	if items := liveScreenItems("zh-Hans", "grok", provider.CodeAuthFailed, place{
+		Provider: grokBot, Browser: false,
+	}, true); len(items) != 0 {
+		t.Errorf("non-browser account should not show Live Screen items: %+v", items)
+	}
+
+	// Pairing-page Live Screen guidance names the pairing page's own button (never 「重新检查」), and hides raw MachineID
+	// when m.Name == m.MachineID.
+	pairItems := liveScreenItems("zh-Hans", "pair-dots", provider.CodeHumanCheck, place{
+		Provider: "dots", Browser: true, MachineID: "mac-raw-999", Machine: "", Online: true, Pairing: pairBrowser,
+	}, false)
+	if len(pairItems) != 1 || strings.Contains(pairItems[0].Title+pairItems[0].Subtitle, "mac-raw-999") ||
+		!strings.Contains(pairItems[0].Subtitle, "「检查登录并添加」") || strings.Contains(pairItems[0].Subtitle, "重新检查") {
+		t.Errorf("pairing liveScreenItems unexpected: %+v", pairItems)
+	}
+}
+
+// Browser busy/timeout errors and legacy NETWORK_ERROR while the bound computer is online never falsely claim
+// "连不上「<电脑名>」"; and 「重新检查」 respects uiBrowserActionTimeout so it always returns a prompt View + Toast
+// without corrupting an existing HUMAN_CHECK Live Screen state.
+func TestBrowserBusyOnlineWordingAndRecheckTimeout(t *testing.T) {
+	// 1. problemOf wording for online computer: distinguishes busy/timeout from offline/unreachable in zh and en.
+	onlinePlace := place{Provider: providerGemini, Browser: true, MachineID: "mac-7f3a", Machine: humanMachine, Backend: "ego", Online: true, Ready: true}
+	for _, code := range []string{provider.CodeBrowserBusy, provider.CodeNetworkError} {
+		for _, l := range []lang{"zh", "en"} {
+			p, ok := problemOf(l, code, onlinePlace)
+			if !ok {
+				t.Fatalf("problemOf(%s, %s) not ok", l, code)
+			}
+			full := p.Short + " " + p.Text(l)
+			if strings.Contains(full, "连不上") || strings.Contains(strings.ToLower(full), "cannot reach") || strings.Contains(full, "不在线") {
+				t.Errorf("online machine %s %s falsely claimed unreachable/offline: %s", l, code, full)
+			}
+			if !strings.Contains(full, humanMachine) || !p.Recheck {
+				t.Errorf("online machine %s %s missing machine name or recheck flag: %+v", l, code, p)
+			}
+		}
+	}
+	notReadyPlace := place{Provider: providerGemini, Browser: true, MachineID: "mac-7f3a", Machine: humanMachine, Backend: "ego", Online: true, Ready: false}
+	if p, _ := problemOf("zh", provider.CodeNetworkError, notReadyPlace); !strings.Contains(p.What, "在线") || !strings.Contains(p.What, "还没就绪") {
+		t.Errorf("online not-ready wording: %+v", p)
+	}
+
+	// 2. Recheck hitting a slow/stuck browser returns promptly within uiBrowserActionTimeout with clear Toast + View,
+	// and preserves an existing HUMAN_CHECK Live Screen card.
+	origTimeout := uiBrowserActionTimeout
+	uiBrowserActionTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { uiBrowserActionTimeout = origTimeout })
+
+	blockRun := make(chan struct{})
+	var closeBlock sync.Once
+	unblock := func() { closeBlock.Do(func() { close(blockRun) }) }
+	t.Cleanup(unblock)
+
+	club := core.New(core.Options{Registry: provider.NewRegistry(), FollowUps: []time.Duration{}, BrowserSyncStagger: -1})
+	t.Cleanup(club.Close)
+	h := startHost(t, pac.Manifest, exttest.Serve(t, Program(club, pac.Version())), json.RawMessage(`{"browser_providers":true}`))
+	h.Answer("browser.machines", func(json.RawMessage) (any, error) {
+		return wire.BrowserMachinesResult{Machines: []wire.BrowserMachine{
+			{MachineID: "mac-7f3a", Name: humanMachine, Backend: "ego", Online: true, Ready: true},
+		}}, nil
+	})
+	var mode string
+	var modeMu sync.Mutex
+	setMode := func(m string) { modeMu.Lock(); mode = m; modeMu.Unlock() }
+	getMode := func() string { modeMu.Lock(); defer modeMu.Unlock(); return mode }
+	setMode("ok")
+
+	h.Answer("browser.run", func(raw json.RawMessage) (any, error) {
+		var p wire.BrowserRunParams
+		_ = json.Unmarshal(raw, &p)
+		switch getMode() {
+		case "slow":
+			<-blockRun
+			return nil, context.DeadlineExceeded
+		case "human":
+			out, _ := json.Marshal(map[string]any{"value": map[string]any{"error": "human check"}})
+			return wire.BrowserRunResult{Backend: "ego", Output: string(out)}, nil
+		default:
+			if strings.Contains(p.Script, "return { email") {
+				out, _ := json.Marshal(map[string]any{"value": map[string]any{"email": "ada@example.com", "name": "Ada", "tasks": 0}})
+				return wire.BrowserRunResult{Backend: "ego", Output: string(out)}, nil
+			}
+			out, _ := json.Marshal(map[string]any{"value": map[string]any{"main": "m1", "tasks": []any{}}})
+			return wire.BrowserRunResult{Backend: "ego", Output: string(out)}, nil
+		}
+	})
+
+	cred := browser.EncodeCredential(browser.Credential{MachineID: "mac-7f3a", Backend: "ego"})
+	space, _ := club.Space(context.Background(), core.DefaultSpace)
+	acct, err := space.AddAccount(context.Background(), protocol.AddAccountParams{Provider: providerGemini, Credential: cred})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setMode("human")
+	act(t, h, pageState{Page: pageAccount, Account: acct.AccountID}, actSync, nil)
+
+	setMode("slow")
+	start := time.Now()
+	res := act(t, h, pageState{Page: pageAccount, Account: acct.AccountID}, actRecheck, nil)
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("recheck on stuck browser took %v, expected prompt timeout near %v", elapsed, uiBrowserActionTimeout)
+	}
+	if res.View == nil || !strings.Contains(res.Toast, "正忙或脚本执行超时") || strings.Contains(res.Toast, "连不上") {
+		t.Fatalf("recheck timeout toast = %q", res.Toast)
+	}
+	rawV, _ := json.Marshal(res.View)
+	checkDecodedViewJSON(t, "recheck timeout view", rawV)
+	noJargon(t, "recheck timeout view", res.View)
+	// Existing HUMAN_CHECK state must remain preserved on the account (Live Screen guidance still present).
+	if !strings.Contains(text(res.View), "查看屏幕") {
+		t.Errorf("recheck timeout overwrote existing HUMAN_CHECK Live Screen guidance: %s", text(res.View))
+	}
+	unblock()
 }

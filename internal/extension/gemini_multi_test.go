@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -56,19 +57,23 @@ func hasHan(s string) bool {
 
 func TestGeminiMultiAccountDiscoveryPairingAndEmailDisplay(t *testing.T) {
 	club := core.New(core.Options{Registry: provider.NewRegistry(), FollowUps: []time.Duration{}})
+	t.Cleanup(club.Close)
 	h := startHost(t, pac.Manifest, exttest.Serve(t, Program(club, pac.Version())), json.RawMessage(`{"browser_providers":true}`))
 	h.Answer("browser.machines", func(json.RawMessage) (any, error) {
 		return wire.BrowserMachinesResult{Machines: []wire.BrowserMachine{
 			{MachineID: "mac-home", Name: "Home Mac", Backend: "ego", Online: true, Ready: true},
 		}}, nil
 	})
+	var slotsMu sync.Mutex
 	var slots []string
 	h.Answer("browser.run", func(raw json.RawMessage) (any, error) {
 		var p wire.BrowserRunParams
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		slotsMu.Lock()
 		slots = append(slots, p.Slot)
+		slotsMu.Unlock()
 		var value any
 		switch {
 		case p.Slot == "pac-gemini-probe":
@@ -163,16 +168,19 @@ func TestGeminiMultiAccountDiscoveryPairingAndEmailDisplay(t *testing.T) {
 		t.Fatalf("accounts = %+v, %v", st.Accounts, err)
 	}
 	distinctSlots := map[string]bool{}
-	for _, sl := range slots {
+	slotsMu.Lock()
+	snapshotSlots := append([]string(nil), slots...)
+	slotsMu.Unlock()
+	for _, sl := range snapshotSlots {
 		if sl != "pac-gemini-probe" {
 			distinctSlots[sl] = true
 		}
 	}
 	if len(distinctSlots) < 2 {
-		t.Fatalf("expected 2 distinct per-account Gemini slots, got %v", slots)
+		t.Fatalf("expected 2 distinct per-account Gemini slots, got %v", snapshotSlots)
 	}
 
-	// 4. Home page, Accounts page, Account detail page, and club_agents_list clearly display both emails.
+	// 4. Home page, Accounts page, Account detail page, and club_agents_list clearly display clean titles + full emails.
 	for _, ui := range []struct{ id, placement string }{
 		{HomeUI, wire.PlacementNavPage},
 		{AccountsUI, wire.PlacementPluginPage},
@@ -182,9 +190,25 @@ func TestGeminiMultiAccountDiscoveryPairingAndEmailDisplay(t *testing.T) {
 			if loc == "zh-Hans" {
 				noJargon(t, ui.id+" list", v)
 			}
-			body := text(v)
-			if !strings.Contains(body, "Ada Lovelace (personal@example.com)") || !strings.Contains(body, "Ada Lovelace (work@example.com)") {
-				t.Errorf("%s %s missing full email display: %s", ui.id, loc, body)
+			var foundPersonal, foundWork bool
+			for _, sec := range v.Sections {
+				for _, it := range sec.Items {
+					if it.Type != "row" {
+						continue
+					}
+					if strings.Contains(it.Title, "@") {
+						t.Errorf("%s %s list row title should stay clean without email in parens: %+v", ui.id, loc, it)
+					}
+					if strings.HasPrefix(it.Title, "Gemini · Ada Lovelace (") && strings.Contains(it.Subtitle, "personal@example.com") {
+						foundPersonal = true
+					}
+					if strings.HasPrefix(it.Title, "Gemini · Ada Lovelace (") && strings.Contains(it.Subtitle, "work@example.com") {
+						foundWork = true
+					}
+				}
+			}
+			if !foundPersonal || !foundWork {
+				t.Errorf("%s %s missing disambiguated clean titles + full email subtitles: %s", ui.id, loc, text(v))
 			}
 		}
 	}
@@ -392,5 +416,348 @@ func TestGeminiPairingEdgeCases(t *testing.T) {
 	noJargon(t, "step2 refind human check", refindHC.View)
 	if !strings.Contains(refindHC.Toast, "重新查找") || strings.Contains(refindHC.Toast, "查找已登录的 Google 账号") {
 		t.Fatalf("step2 refind human check named wrong button: %q", refindHC.Toast)
+	}
+	if !strings.Contains(text(refindHC.View), "查看屏幕") {
+		t.Fatalf("step2 refind human check missing Live Screen guidance: %s", text(refindHC.View))
+	}
+}
+
+// Five discovered Google accounts selected together: multi-account pairing must NOT block on synchronous initial syncs
+// (which previously tripped Persona Hub's 20s ui.action timeout -> HTTP 502 "扩展返回的界面无法显示"), and every
+// returned View (partial add, all-5 add, partial failure, oversized state) must satisfy wire.DecodeCheckedViewJSON,
+// exttest.CheckView, and noJargon in both zh-Hans and en.
+func TestGeminiFiveAccountBatchPairingViewAndNonBlockingSync(t *testing.T) {
+	club := core.New(core.Options{Registry: provider.NewRegistry(), FollowUps: []time.Duration{}})
+	t.Cleanup(club.Close)
+	syncGate := make(chan struct{})
+	var closeGate sync.Once
+	unlockSync := func() { closeGate.Do(func() { close(syncGate) }) }
+	t.Cleanup(unlockSync)
+	h := startHost(t, pac.Manifest, exttest.Serve(t, Program(club, pac.Version())), json.RawMessage(`{"browser_providers":true}`))
+	h.Answer("browser.machines", func(json.RawMessage) (any, error) {
+		return wire.BrowserMachinesResult{Machines: []wire.BrowserMachine{
+			{MachineID: "mac-studio", Name: "Studio Mac", Backend: "ego", Online: true, Ready: true},
+		}}, nil
+	})
+	failEmails := map[string]bool{}
+	var failMu sync.Mutex
+	five := []map[string]any{
+		{"email": "alpha.one@example.com", "name": "Alpha User", "auth_user": 0},
+		{"email": "beta.two@example.com", "name": "Beta User", "auth_user": 1},
+		{"email": "gamma.three@example.com", "name": "Gamma User", "auth_user": 2},
+		{"email": "delta.four@example.com", "name": "Delta User", "auth_user": 3},
+		{"email": "epsilon.five@example.com", "name": "Epsilon User", "auth_user": 4},
+	}
+	h.Answer("browser.run", func(raw json.RawMessage) (any, error) {
+		var p wire.BrowserRunParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		var value any
+		switch {
+		case p.Slot == "pac-gemini-probe":
+			value = map[string]any{"accounts": five}
+		case strings.Contains(p.Script, "return { email"):
+			matchedEmail, matchedName, matchedIdx := "", "", 0
+			for _, acct := range five {
+				em := acct["email"].(string)
+				if strings.Contains(p.Script, `"`+em+`"`) {
+					matchedEmail = em
+					matchedName = acct["name"].(string)
+					matchedIdx = acct["auth_user"].(int)
+					break
+				}
+			}
+			failMu.Lock()
+			blocked := failEmails[matchedEmail]
+			failMu.Unlock()
+			if blocked {
+				value = map[string]any{"error": "human check"}
+			} else {
+				value = map[string]any{"email": matchedEmail, "name": matchedName, "tasks": 1, "authUser": matchedIdx}
+			}
+		case strings.Contains(p.Script, "return { main"):
+			// Block initial ListSessions until syncGate closes: proves multi-account pairing never waits on sync!
+			<-syncGate
+			value = map[string]any{"main": "m1", "tasks": []map[string]any{{"id": "t1", "title": "Task", "at": 1, "status": "ready"}}}
+		default:
+			value = map[string]any{"messages": []any{}}
+		}
+		out, _ := json.Marshal(map[string]any{"value": value, "url": "https://gemini.google.com/app", "title": "Gemini"})
+		return wire.BrowserRunResult{Backend: "ego", Output: string(out)}, nil
+	})
+
+	// 1. Discover 5 accounts.
+	st0 := pageState{Page: pageBrowserPair, Provider: providerGemini}
+	discRes := act(t, h, st0, actBrowserDiscover, map[string]string{fieldMachine: "mac-studio|ego"})
+	if discRes.View == nil || !strings.Contains(discRes.Toast, "找到 5 个已登录的 Google 账号") {
+		t.Fatalf("discover 5 accounts = %+v", discRes)
+	}
+	stDisc := stateFrom(t, discRes.View)
+
+	// 2. Select 3 of 5 accounts while syncGate is BLOCKED: action must return promptly without waiting for ListSessions!
+	sel3, _ := json.Marshal([]string{"alpha.one@example.com", "beta.two@example.com", "gamma.three@example.com"})
+	var raw3 json.RawMessage
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- h.Call("ui.action", wire.UIParams{
+			Contribution: HomeUI, Placement: wire.PlacementNavPage, Size: "full", UIVersion: 6, Locale: "zh-Hans",
+			State: stateOf(stDisc), Action: actBrowserPair,
+			Values: map[string]string{fieldMachine: "mac-studio|ego", fieldGeminiAccounts: string(sel3)},
+		}, &raw3)
+	}()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("batch add 3 accounts failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		unlockSync()
+		t.Fatal("batch add 3 accounts blocked on synchronous initial sync (would hit Persona Hub 20s uiTimeout)")
+	}
+	var ar3 struct {
+		View  json.RawMessage `json:"view"`
+		Toast string          `json:"toast"`
+	}
+	if err := json.Unmarshal(raw3, &ar3); err != nil {
+		t.Fatal(err)
+	}
+	if err := exttest.CheckView(ar3.View, false); err != nil {
+		t.Fatalf("3-of-5 exttest.CheckView: %v", err)
+	}
+	v3 := checkDecodedViewJSON(t, "3-of-5 zh", ar3.View)
+	noJargon(t, "3-of-5 zh", v3)
+	if !strings.Contains(ar3.Toast, "已添加 3 个账号") || !strings.Contains(ar3.Toast, "后台错峰同步") {
+		t.Fatalf("3-of-5 toast = %q", ar3.Toast)
+	}
+	// Remaining 2 accounts are still selectable in multichoice; verify English view too.
+	stAfter3 := stateFrom(t, v3)
+	stAfter3En := stAfter3
+	stAfter3En.Note, stAfter3En.NoteTone = "", ""
+	_, v3En := renderRaw(t, h, HomeUI, wire.PlacementNavPage, "en", 6, stAfter3En)
+	if hasHan(text(v3En)) || !strings.Contains(text(v3En), "delta.four@example.com") || !strings.Contains(text(v3En), "epsilon.five@example.com") {
+		t.Fatalf("3-of-5 remaining en = %s", text(v3En))
+	}
+
+	// 3. Select the remaining 2 accounts where 1 succeeds and 1 fails with human check (partial failure + Live Screen help).
+	failMu.Lock()
+	failEmails["epsilon.five@example.com"] = true
+	failMu.Unlock()
+	sel2, _ := json.Marshal([]string{"delta.four@example.com", "epsilon.five@example.com"})
+	for _, loc := range []string{"zh-Hans", "en"} {
+		if loc == "en" {
+			// For en, re-test with epsilon still failing (delta already paired -> ALREADY_PAIRED + human check).
+		}
+		var rawPartial json.RawMessage
+		if err := h.Call("ui.action", wire.UIParams{
+			Contribution: HomeUI, Placement: wire.PlacementNavPage, Size: "full", UIVersion: 6, Locale: loc,
+			State: stateOf(stAfter3), Action: actBrowserPair,
+			Values: map[string]string{fieldMachine: "mac-studio|ego", fieldGeminiAccounts: string(sel2)},
+		}, &rawPartial); err != nil {
+			t.Fatalf("partial %s: %v", loc, err)
+		}
+		var arP struct {
+			View  json.RawMessage `json:"view"`
+			Toast string          `json:"toast"`
+		}
+		if err := json.Unmarshal(rawPartial, &arP); err != nil {
+			t.Fatal(err)
+		}
+		if err := exttest.CheckView(arP.View, false); err != nil {
+			t.Fatalf("partial %s exttest.CheckView: %v", loc, err)
+		}
+		vp := checkDecodedViewJSON(t, "partial "+loc, arP.View)
+		if loc == "zh-Hans" {
+			noJargon(t, "partial zh", vp)
+			if !strings.Contains(text(vp), "查看屏幕") {
+				t.Errorf("partial zh human check missing Live Screen guidance: %s", text(vp))
+			}
+		} else if hasHan(text(vp)) {
+			t.Errorf("partial en leaked Chinese: %s", text(vp))
+		}
+	}
+
+	// Release background syncs and finish adding the 5th account.
+	unlockSync()
+	failMu.Lock()
+	delete(failEmails, "epsilon.five@example.com")
+	failMu.Unlock()
+	sel5th, _ := json.Marshal([]string{"epsilon.five@example.com"})
+	res5 := act(t, h, stAfter3, actBrowserPair, map[string]string{
+		fieldMachine:        "mac-studio|ego",
+		fieldGeminiAccounts: string(sel5th),
+	})
+	if res5.View == nil {
+		t.Fatalf("5th account add returned nil view: %+v", res5)
+	}
+	raw5, _ := json.Marshal(res5.View)
+	checkDecodedViewJSON(t, "5th account doneView", raw5)
+	noJargon(t, "5th account doneView", res5.View)
+
+	space, err := club.Space(context.Background(), core.DefaultSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := space.Status(context.Background())
+	if err != nil || len(st.Accounts) != 5 {
+		t.Fatalf("expected 5 independently paired Gemini accounts, got %d (%v)", len(st.Accounts), err)
+	}
+
+	// 4. Verify encodeBoundedState always keeps v.State <= wire.StateMost even under extreme Note + Discovered sizes.
+	huge := pageState{
+		Page:       pageBrowserPair,
+		Provider:   providerGemini,
+		Machine:    "mac-studio|ego",
+		Note:       strings.Repeat("超长提示说明", 2000),
+		NoteTone:   wire.ToneCaution,
+		Discovered: strings.Repeat(`{"e":"a@example.com","n":"Name","u":0},`, 300),
+	}
+	encoded := encodeBoundedState(huge)
+	if len(encoded) > wire.StateMost {
+		t.Fatalf("encodeBoundedState exceeded wire.StateMost: %d > %d", len(encoded), wire.StateMost)
+	}
+}
+
+// Verify multi-account Gemini pairing runs strictly serially (never spawning concurrent tabs against ego lite) and
+// renders a unified clean account list format (clean title without "(email)", full email in subtitle, and disambiguation
+// for same-name accounts) across pre-0.7.15, 0.7.15/0.7.16, and newly paired 0.7.17 accounts.
+func TestGeminiMultiAccountSerialPairingAndUnifiedListDisplay(t *testing.T) {
+	club := core.New(core.Options{
+		Registry:              provider.NewRegistry(),
+		FollowUps:             []time.Duration{},
+		BrowserSyncStagger:    -1,
+		AsyncInitialSyncDelay: time.Hour, // keep background syncs quiet while checking serial verify
+	})
+	t.Cleanup(club.Close)
+	h := startHost(t, pac.Manifest, exttest.Serve(t, Program(club, pac.Version())), json.RawMessage(`{"browser_providers":true}`))
+	h.Answer("browser.machines", func(json.RawMessage) (any, error) {
+		return wire.BrowserMachinesResult{Machines: []wire.BrowserMachine{
+			{MachineID: "mac-mini", Name: "Mac mini", Backend: "ego", Online: true, Ready: true},
+		}}, nil
+	})
+	var inFlight, maxInFlight int
+	var mu sync.Mutex
+	discovered := []map[string]any{
+		{"email": "alpha@example.com", "name": "Alpha", "auth_user": 0},
+		{"email": "beta1@example.com", "name": "Twin Name", "auth_user": 1},
+		{"email": "beta2@example.com", "name": "Twin Name", "auth_user": 2},
+		{"email": "noname@example.com", "name": "", "auth_user": 3},
+	}
+	h.Answer("browser.run", func(raw json.RawMessage) (any, error) {
+		var p wire.BrowserRunParams
+		_ = json.Unmarshal(raw, &p)
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+		defer func() {
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+		}()
+		var value any
+		switch {
+		case p.Slot == "pac-gemini-probe":
+			value = map[string]any{"accounts": discovered}
+		case strings.Contains(p.Script, "return { email"):
+			for _, d := range discovered {
+				em := d["email"].(string)
+				if strings.Contains(p.Script, `"`+em+`"`) {
+					value = map[string]any{"email": em, "name": d["name"].(string), "tasks": 0, "authUser": d["auth_user"].(int)}
+					break
+				}
+			}
+		default:
+			value = map[string]any{"main": "m1", "tasks": []any{}}
+		}
+		out, _ := json.Marshal(map[string]any{"value": value, "url": "https://gemini.google.com/app", "title": "Gemini"})
+		return wire.BrowserRunResult{Backend: "ego", Output: string(out)}, nil
+	})
+
+	// Seed one legacy pre-0.7.15 account and one 0.7.15/0.7.16 "Name (email)" auto account before pairing new ones.
+	ctx := context.Background()
+	space, _ := club.Space(ctx, core.DefaultSpace)
+	now := time.Now().UnixMilli()
+	for _, seed := range []store.Account{
+		{
+			AccountID: "a_old_legacy", Provider: providerGemini, DisplayName: "Gemini · Legacy One",
+			NameSource: names.SourceAuto, ExternalAccountID: "gemini:legacy.one@example.com",
+			Status: protocol.AccountActive, AssistantControl: string(core.ControlOff), CreatedAt: now - 2000, UpdatedAt: now - 2000,
+		},
+		{
+			AccountID: "a_old_0716", Provider: providerGemini, DisplayName: "Gemini · Rowan (rowan@example.com)",
+			NameSource: names.SourceAuto, ExternalAccountID: "gemini:rowan@example.com",
+			Status: protocol.AccountActive, AssistantControl: string(core.ControlOff), CreatedAt: now - 1000, UpdatedAt: now - 1000,
+		},
+	} {
+		if err := space.Store().InsertAccount(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	discRes := act(t, h, pageState{Page: pageBrowserPair, Provider: providerGemini}, actBrowserDiscover, map[string]string{fieldMachine: "mac-mini|ego"})
+	stDisc := stateFrom(t, discRes.View)
+	selAll, _ := json.Marshal([]string{"alpha@example.com", "beta1@example.com", "beta2@example.com", "noname@example.com"})
+	pairRes := act(t, h, stDisc, actBrowserPair, map[string]string{
+		fieldMachine:        "mac-mini|ego",
+		fieldGeminiAccounts: string(selAll),
+	})
+	if pairRes.View == nil || !strings.Contains(pairRes.Toast, "已添加 4 个账号") {
+		t.Fatalf("serial pair 4 accounts = %+v", pairRes)
+	}
+	mu.Lock()
+	gotMax := maxInFlight
+	mu.Unlock()
+	if gotMax != 1 {
+		t.Fatalf("batch Gemini pairing max in-flight browser.run = %d, want 1 (strictly serial)", gotMax)
+	}
+
+	// Every row in Home and Accounts lists (zh-Hans and en) must have a clean title (no email in title) and the full
+	// email in its subtitle, with disambiguated numbering for Twin Name (1) / Twin Name (2).
+	wantRows := map[string]string{
+		"legacy.one@example.com": "Gemini · Legacy One",
+		"rowan@example.com":      "Gemini · Rowan",
+		"alpha@example.com":      "Gemini · Alpha",
+		"beta1@example.com":      "Gemini · Twin Name (1)",
+		"beta2@example.com":      "Gemini · Twin Name (2)",
+		"noname@example.com":     "Gemini · noname",
+	}
+	for _, ui := range []struct{ id, placement string }{
+		{HomeUI, wire.PlacementNavPage},
+		{AccountsUI, wire.PlacementPluginPage},
+	} {
+		for _, loc := range []string{"zh-Hans", "en"} {
+			raw, v := renderRaw(t, h, ui.id, ui.placement, loc, 11, pageState{})
+			if err := exttest.CheckView(raw, false); err != nil {
+				t.Fatalf("%s %s exttest.CheckView: %v", ui.id, loc, err)
+			}
+			if loc == "zh-Hans" {
+				noJargon(t, ui.id+" unified list", v)
+			}
+			matched := map[string]string{}
+			for _, sec := range v.Sections {
+				for _, it := range sec.Items {
+					if it.Type != "row" || !strings.HasPrefix(it.Key, "acct-") {
+						continue
+					}
+					if strings.Contains(it.Title, "@") {
+						t.Errorf("%s %s row title contains raw email: %+v", ui.id, loc, it)
+					}
+					for em := range wantRows {
+						if strings.Contains(it.Subtitle, em) {
+							matched[em] = it.Title
+						}
+					}
+				}
+			}
+			for em, wantTitle := range wantRows {
+				if matched[em] != wantTitle {
+					t.Errorf("%s %s email %s -> title %q, want %q (all=%v)", ui.id, loc, em, matched[em], wantTitle, matched)
+				}
+			}
+		}
 	}
 }
