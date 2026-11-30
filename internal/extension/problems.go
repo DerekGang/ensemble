@@ -178,6 +178,12 @@ func problemOf(l lang, code string, w place) (problem, bool) {
 		p.Short = l.t("对方限流", "rate limited")
 		p.What = l.t(label+" 说请求太多，暂时限流了。", label+" says there were too many requests and is limiting them for now.")
 		p.Do = l.t(later+"。", later+".")
+	case code == provider.CodeModelUnavailable:
+		p.Short = l.t("找不到或切不到指定模型", "model unavailable")
+		p.What = l.t(label+" 没能切换到指定的模型（这个账号可能没有该模型，或页面未能选中），所以没有发出去，也没有改用别的模型。",
+			label+" could not switch to the requested model (it may not be offered on this account, or the page did not select it), so nothing was sent and no fallback model was used.")
+		p.Do = l.t("请打开账号页点「刷新可用模型」确认可用模型名，再重试。",
+			"Open the account page, tap Refresh models to check the available names, and try again.")
 	case code == provider.CodeNotFound:
 		p.Short = l.t("找不到", "not found")
 		p.What = l.t(label+" 上找不到要找的内容（可能已删除，或这个账号下还没有）。", label+" has nothing at that address (deleted, or not made yet).")
@@ -226,7 +232,7 @@ func providerCode(code string) bool {
 	switch code {
 	case provider.CodeAuthFailed, provider.CodeRateLimited, provider.CodeNotFound, provider.CodeUnavailable,
 		provider.CodeBadResponse, provider.CodeNetworkError, provider.CodeUpstreamError, provider.CodeRequestFailed,
-		provider.CodeHumanCheck:
+		provider.CodeHumanCheck, provider.CodeModelUnavailable:
 		return true
 	}
 	return false

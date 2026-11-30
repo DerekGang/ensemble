@@ -226,6 +226,8 @@ func geminiError(msg string) error {
 		return &provider.Error{Code: provider.CodeNotFound}
 	case "account mismatch":
 		return &provider.Error{Code: provider.CodeAuthFailed}
+	case "model unavailable":
+		return &provider.Error{Code: provider.CodeModelUnavailable}
 	}
 	return dotsError(msg)
 }
@@ -503,15 +505,17 @@ func (geminiSite) send(ctx context.Context, a *Adapter, credential string, sessi
 		return provider.SendResult{}, &provider.Error{Code: provider.CodeNotFound}
 	}
 	target := a.geminiTarget(credential)
+	model := strings.TrimSpace(msg.Model)
 	var r struct {
 		Error    string `json:"error"`
 		Sent     bool   `json:"sent"`
 		Clicked  bool   `json:"clicked"`
 		Answered bool   `json:"answered"`
 		ID       string `json:"id"`
+		Model    string `json:"model"`
 		AuthUser *int   `json:"authUser"`
 	}
-	if err := a.runSend(ctx, credential, geminiSendScriptFor(target, id, text), &r); err != nil {
+	if err := a.runSend(ctx, credential, geminiSendScriptWithModelFor(target, id, text, model), &r); err != nil {
 		var pe *provider.Error
 		if errors.As(err, &pe) && pe.Code == provider.CodeAuthFailed {
 			return provider.SendResult{}, err
@@ -519,7 +523,7 @@ func (geminiSite) send(ctx context.Context, a *Adapter, credential string, sessi
 		return provider.SendResult{Status: provider.Unconfirmed, Error: provider.CodeOf(err)}, nil
 	}
 	switch r.Error {
-	case "auth", "account mismatch", "no task":
+	case "auth", "account mismatch", "no task", "model unavailable":
 		return provider.SendResult{}, geminiError(r.Error)
 	case "human check", "http 429":
 		// Refused before anything was typed: nothing went out.
@@ -541,22 +545,28 @@ func (geminiSite) send(ctx context.Context, a *Adapter, credential string, sessi
 	if r.ID != "" {
 		ext = r.ID + ":u" // as listMessages names the user's turn
 	}
-	return provider.SendResult{Status: provider.Sent, ExternalID: ext}, nil
+	return provider.SendResult{Status: provider.Sent, ExternalID: ext, Model: strings.TrimSpace(r.Model)}, nil
 }
 
 // geminiSendScript sends text into conversation id ("main" for the main chat) on the default account.
 func geminiSendScript(id, text string) string {
-	return geminiSendScriptFor(geminiLegacyTarget(), id, text)
+	return geminiSendScriptWithModelFor(geminiLegacyTarget(), id, text, "")
 }
 
-// geminiSendScriptFor sends text into conversation id ("main" for the main chat) for target. Each look is its own
-// short evaluate. For multi-account bindings it resolves the account's /u/<n> index (healing index drift by email)
-// and verifies the logged-in email matches target.email before touching the composer, so a send can never land in the
-// wrong Google account.
+// geminiSendScriptFor sends text into conversation id ("main" for the main chat) for target without changing model.
 func geminiSendScriptFor(target geminiAccountTarget, id, text string) string {
+	return geminiSendScriptWithModelFor(target, id, text, "")
+}
+
+// geminiSendScriptWithModelFor sends text into conversation id ("main" for the main chat) for target, switching to
+// model (when non-empty) and verifying selection before typing and before sending. For multi-account bindings it
+// resolves the account's /u/<n> index (healing index drift by email) and verifies the logged-in email matches
+// target.email before touching the composer, so a send can never land in the wrong Google account or wrong model.
+func geminiSendScriptWithModelFor(target geminiAccountTarget, id, text, model string) string {
 	args, _ := json.Marshal(map[string]any{
 		"text":         text,
 		"id":           id,
+		"model":        strings.TrimSpace(model),
 		"answerWaitMs": geminiAnswerWaitMs,
 		"budgetMs":     int((geminiSendTimeout - 10*time.Second) / time.Millisecond),
 		"targetEmail":  target.email,
@@ -581,6 +591,7 @@ const waitIdle = async (ms) => {
   }
   return true;
 };
+%s
 %s
 // 1. Not under an answer being written in this tab: still writing after the wait, the page is not left (that
 // would lose the turn it answers) and the send is refused.
@@ -672,6 +683,13 @@ if (isNew) {
 }
 // 3. Not while Gemini still writes an answer in the conversation.
 if (!(await waitIdle(20000))) return { error: "busy" };
+// 3.5. Switch to the target model (if requested) before typing anything; never silently send with the wrong model.
+let selectedModel = "";
+if (ARGS0.model) {
+  const picked = await __selectGeminiModel(page, ARGS0.model, left);
+  if (!picked || picked.error) return { error: (picked && picked.error) || "model unavailable", detail: picked && picked.detail };
+  selectedModel = picked.model || ARGS0.model;
+}
 // 4. Gemini puts back a draft it kept for the conversation a moment after the page shows: wait for the composer to
 // settle, empty it, type, and send only when it holds exactly this text.
 const settle = async () => {
@@ -709,6 +727,14 @@ if (!ready) {
 if (!ready) {
   await setDraft("");
   return { error: "not sent" };
+}
+if (ARGS0.model) {
+  const chk = await __verifyGeminiModel(page, selectedModel || ARGS0.model);
+  if (!chk.ok) {
+    await setDraft("");
+    return { error: "model unavailable", detail: "lost" };
+  }
+  if (chk.current) selectedModel = chk.current;
 }
 const want = norm(ARGS0.text);
 before = { ...(await look()), fresh: before.fresh };
@@ -772,10 +798,11 @@ if (isNew && ARGS0.id === "main" && conv && conv !== kept) {
   await page.evaluate(([k, v]) => { try { localStorage.setItem(k, v); } catch (e) {} }, [MAIN_KEY, conv]).catch(() => {});
 }
 const out = { sent: true, clicked, answered, id: turn, conversation: conv };
+if (selectedModel) out.model = selectedModel;
 if (resolvedAuthUser !== null) out.authUser = resolvedAuthUser;
 return out;
 `, args, target.mainKey, geminiMainKey, geminiComposerSel, geminiSendSel, geminiStopSel, geminiQuerySel, geminiQueryTextSel, geminiChatModeSel,
-		geminiEnsureAccountHelpersJS(), geminiAccountInfoJS, geminiStorageJS, geminiHumanCheckJS, geminiAccountInfoJS, geminiPrelude)
+		geminiEnsureAccountHelpersJS(), geminiModelPickerHelpersJS(), geminiAccountInfoJS, geminiStorageJS, geminiHumanCheckJS, geminiAccountInfoJS, geminiPrelude)
 }
 
 // readQuota reads Gemini's real usage windows (Current usage + Weekly limit and their reset times) from

@@ -61,14 +61,16 @@ func geminiStartTitle(title, text string) string {
 	return line
 }
 
-// createSession opens a new Gemini task with text as its first message.
-func (geminiSite) createSession(ctx context.Context, a *Adapter, credential, title, text string) (provider.RemoteSession, provider.SendResult, error) {
+// createSession opens a new Gemini task with text as its first message, optionally switching to opts.Model before
+// sending.
+func (geminiSite) createSession(ctx context.Context, a *Adapter, credential, text string, opts provider.StartOptions) (provider.RemoteSession, provider.SendResult, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return provider.RemoteSession{}, provider.SendResult{}, errors.New("empty message")
 	}
 	target := a.geminiTarget(credential)
-	title = geminiStartTitle(title, text)
+	title := geminiStartTitle(opts.Title, text)
+	model := strings.TrimSpace(opts.Model)
 	var r struct {
 		Error        string `json:"error"`
 		Sent         bool   `json:"sent"`
@@ -76,10 +78,11 @@ func (geminiSite) createSession(ctx context.Context, a *Adapter, credential, tit
 		Answered     bool   `json:"answered"`
 		ID           string `json:"id"`
 		Conversation string `json:"conversation"`
+		Model        string `json:"model"`
 		AuthUser     *int   `json:"authUser"`
 	}
 	started := time.Now().UnixMilli()
-	if err := a.runSend(ctx, credential, geminiStartTaskScriptFor(target, title, text, started), &r); err != nil {
+	if err := a.runSend(ctx, credential, geminiStartTaskScriptWithModelFor(target, title, text, model, started), &r); err != nil {
 		var pe *provider.Error
 		if errors.As(err, &pe) && pe.Code == provider.CodeAuthFailed || didNotRun(err) {
 			// Signed out, or the script never reached the browser (no driver, the tab never free): nothing went.
@@ -90,7 +93,7 @@ func (geminiSite) createSession(ctx context.Context, a *Adapter, credential, tit
 	}
 	switch r.Error {
 	case "":
-	case "auth", "account mismatch", "human check", "http 429":
+	case "auth", "account mismatch", "human check", "http 429", "model unavailable":
 		return provider.RemoteSession{}, provider.SendResult{}, geminiError(r.Error)
 	case "task mode":
 		return provider.RemoteSession{}, provider.SendResult{}, &provider.Error{Code: provider.CodeTaskMode}
@@ -108,6 +111,11 @@ func (geminiSite) createSession(ctx context.Context, a *Adapter, credential, tit
 	}
 	a.noteAuthUser(target.cred, r.AuthUser)
 	prefix := target.effectivePrefix(r.AuthUser)
+	ref := map[string]string{"url": geminiAppURL(prefix, conv), "status": geminiRunning}
+	selectedModel := strings.TrimSpace(r.Model)
+	if selectedModel != "" {
+		ref["model"] = selectedModel
+	}
 	sess := provider.RemoteSession{
 		ExternalID: conv,
 		Title:      title,
@@ -115,9 +123,9 @@ func (geminiSite) createSession(ctx context.Context, a *Adapter, credential, tit
 		// The time of the owner's first message, the task's own first activity.
 		LastActivityMs: started,
 		CanSend:        true,
-		Ref:            map[string]string{"url": geminiAppURL(prefix, conv), "status": geminiRunning},
+		Ref:            ref,
 	}
-	res := provider.SendResult{Status: provider.Sent}
+	res := provider.SendResult{Status: provider.Sent, Model: selectedModel}
 	if turn := strings.TrimSpace(r.ID); turn != "" {
 		res.ExternalID = turn + ":u" // as listMessages names the user's turn
 		res.Messages = []provider.RemoteMessage{{
@@ -147,15 +155,23 @@ const taskMode = () => page.evaluate((sel) => {
 
 // geminiStartTaskScript opens a new conversation on the default account, switches it to 任务 mode and sends text.
 func geminiStartTaskScript(title, text string, at int64) string {
-	return geminiStartTaskScriptFor(geminiLegacyTarget(), title, text, at)
+	return geminiStartTaskScriptWithModelFor(geminiLegacyTarget(), title, text, "", at)
 }
 
 // geminiStartTaskScriptFor opens a new conversation for target (/u/<n>/app with strict email verification and index
-// drift healing for multi-account bindings), switches it to 任务 mode and sends text as its first message.
+// drift healing for multi-account bindings), switches it to 任务 mode and sends text without changing model.
 func geminiStartTaskScriptFor(target geminiAccountTarget, title, text string, at int64) string {
+	return geminiStartTaskScriptWithModelFor(target, title, text, "", at)
+}
+
+// geminiStartTaskScriptWithModelFor opens a new conversation for target (/u/<n>/app with strict email verification and
+// index drift healing for multi-account bindings), switches it to 任务 mode, selects model (when non-empty) and
+// verifies both Task mode and model before sending text as its first message.
+func geminiStartTaskScriptWithModelFor(target geminiAccountTarget, title, text, model string, at int64) string {
 	args, _ := json.Marshal(map[string]any{
 		"text":         text,
 		"title":        title,
+		"model":        strings.TrimSpace(model),
 		"at":           at,
 		"max":          geminiStartedMax,
 		"answerWaitMs": geminiAnswerWaitMs,
@@ -181,6 +197,7 @@ const waitIdle = async (ms) => {
   }
   return true;
 };
+%s
 %s
 %s
 let resolvedAuthUser = null;
@@ -242,13 +259,23 @@ if (mode !== "on") {
   }
   if (mode !== "on") return { error: "task mode", mode };
 }
-return { look };
+// 3.5. Target model (if requested), strictly after Task mode so switching modes never resets it.
+let selectedModel = "";
+if (ARGS0.model) {
+  const picked = await __selectGeminiModel(page, ARGS0.model, left);
+  if (!picked || picked.error) return { error: (picked && picked.error) || "model unavailable", detail: picked && picked.detail };
+  selectedModel = picked.model || ARGS0.model;
+  // Selecting a model must not silently drop Task mode.
+  if ((await taskMode()) !== "on") return { error: "task mode", mode: "lost" };
+}
+return { look, selectedModel };
 } catch (e) {
   return { error: "not sent", cause: String((e && e.message) || e) };
 }
 })();
 if (prep.error) return prep;
 const look = prep.look;
+let selectedModel = prep.selectedModel || "";
 // 4. Type and send.
 const settle = async () => {
   let prev = null;
@@ -289,6 +316,14 @@ if (!ready) {
 if ((await taskMode()) !== "on") {
   await setDraft("");
   return { error: "task mode", mode: "lost" };
+}
+if (ARGS0.model) {
+  const chk = await __verifyGeminiModel(page, selectedModel || ARGS0.model);
+  if (!chk.ok) {
+    await setDraft("");
+    return { error: "model unavailable", detail: "lost" };
+  }
+  if (chk.current) selectedModel = chk.current;
 }
 const want = norm(ARGS0.text);
 const went = (now) => now.turns > 0 && norm(now.last) === want;
@@ -357,10 +392,11 @@ const found = await page.evaluate(async ([want, since]) => {
 const conv = found.conv || kept;
 if (conv && conv !== kept) await keep(conv);
 const out = { sent: true, clicked, answered, id: found.turn || "", conversation: conv };
+if (selectedModel) out.model = selectedModel;
 if (resolvedAuthUser !== null) out.authUser = resolvedAuthUser;
 return out;
 `, args, target.startedKey, geminiStartedKey, geminiComposerSel, geminiSendSel, geminiStopSel, geminiQuerySel, geminiQueryTextSel, geminiTaskModeSel,
-		geminiTaskModeJS, geminiEnsureAccountHelpersJS(), geminiHumanCheckJS, geminiAccountInfoJS, geminiAccountInfoJS, geminiStorageJS, geminiPrelude)
+		geminiTaskModeJS, geminiEnsureAccountHelpersJS(), geminiModelPickerHelpersJS(), geminiHumanCheckJS, geminiAccountInfoJS, geminiAccountInfoJS, geminiStorageJS, geminiPrelude)
 }
 
 // geminiStartedTasks is the started tasks the page answered, by id (the first, newest, of an id kept twice).

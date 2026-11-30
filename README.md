@@ -225,16 +225,17 @@ camelCase, parameters in snake_case), so the extension shell passes them through
 | `agentsrc.status` | — | `{enabled, setup?, providers, accounts}` |
 | `agentsrc.sessions` | — | `{sessions: [...]}` |
 | `agentsrc.messages` | `session_key`, `cursor?`, `limit?` | `{session?, messages, hasMore, nextCursor?}` |
-| `agentsrc.send` | `session_key`, `client_id` (UUID), `text` | the message as queued, with `local {clientId, status, error?}` |
+| `agentsrc.send` | `session_key`, `client_id` (UUID), `text`, `model?` | the message as queued, with `local {clientId, status, error?}` (`model` switches model on supporting providers such as Gemini before sending; fails closed with `MODEL_UNAVAILABLE` if unavailable) |
 | `agentsrc.delete_message` | `session_key`, `client_id` | `{}`: cancels a send that has not gone out |
 | `agentsrc.mark_read` | `session_key` | `{}` |
 | `agentsrc.search` | `q` | `{hits: [...]}` (words, and CJK by n-grams) |
 | `club.info` | — | `{version, protocolVersion, providers, browser}` |
 | `club.accounts.add` | `provider`, `credential`, `display_name?` | the account (verified with the provider, then synced once) |
-| `club.accounts.update` | `account_id`, `paused?`, `display_name?`, `assistant_control?`, `show_quota?` | the account |
+| `club.accounts.update` | `account_id`, `paused?`, `display_name?`, `assistant_control?`, `show_quota?`, `default_model?` | the account |
 | `club.accounts.replace_credential` | `account_id`, `credential` | the account (the same remote account only) |
 | `club.accounts.remove` | `account_id`, `delete_data?` | `{}` |
 | `club.accounts.sync` | `account_id` | the account after one sync round |
+| `club.accounts.models` | `account_id` | the account after refreshing its available models and current model (Gemini Tasks) |
 | `club.live` | `session_key` | `{supported, running, composing}` (asked at most every 3 s per session) |
 | `club.settings.get` / `set` | — / `browser_identity` | `{browserIdentity}` (kept only, in this version) |
 | `club.outbox.dismiss` | `session_key`, `client_id` | `{}`: removes a failed send, releasing its client id |
@@ -242,7 +243,7 @@ camelCase, parameters in snake_case), so the extension shell passes them through
 | `club.logins.grok_bot.poll` | `login_id`, `display_name?` | `{status: pending}` or `{status: done, account}` |
 | `club.logins.grok_bot.cancel` | `login_id` | `{}` |
 | `club.import` | `path`, `only_providers?`, `dry_run?` | `{accounts, skipped, dryRun?}` ([docs/import-bundle.md](docs/import-bundle.md)) |
-| `club.sessions.start` | `account_id`, `text`, `title?`, `client_id?` | the new session (Gemini Tasks: `kind: "task"`, in Task mode, refused with `TASK_MODE_UNAVAILABLE` when Task mode does not switch on; `START_UNCONFIRMED` when the first message may have gone unnamed); `unsupported` (`PROVIDER_UNAVAILABLE`) on a provider that cannot |
+| `club.sessions.start` | `account_id`, `text`, `title?`, `model?`, `client_id?` | the new session (Gemini Tasks: `kind: "task"`, in Task mode, optionally switched to `model` or the account's `default_model` and verified before sending; refused with `TASK_MODE_UNAVAILABLE` when Task mode does not switch on, `MODEL_UNAVAILABLE` when the target model is unavailable or fails to select, and `START_UNCONFIRMED` when the first message may have gone unnamed); `unsupported` (`PROVIDER_UNAVAILABLE`) on a provider that cannot |
 | `club.sessions.interrupt` | | `unsupported` (`PROVIDER_UNAVAILABLE`): no provider in this build can |
 | `club.export`, `club.logins.browser.*` | | `unsupported`: not in this version |
 

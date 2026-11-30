@@ -135,7 +135,7 @@ type siteImpl interface {
 // siteSessionCreator is an optional capability of a siteImpl that opens a new session with its first message
 // (club.sessions.start): Gemini's, in its task mode.
 type siteSessionCreator interface {
-	createSession(ctx context.Context, a *Adapter, credential, title, text string) (provider.RemoteSession, provider.SendResult, error)
+	createSession(ctx context.Context, a *Adapter, credential, text string, opts provider.StartOptions) (provider.RemoteSession, provider.SendResult, error)
 }
 
 // siteQuotaReader is an optional capability of a siteImpl that reads real usage/quota windows inside the signed-in tab.
@@ -291,11 +291,17 @@ func (a *Adapter) SupportsStart() bool {
 
 // CreateSession opens a new session on the site with its first message; a site that cannot answers UNAVAILABLE.
 func (a *Adapter) CreateSession(ctx context.Context, credential, title, text string) (provider.RemoteSession, provider.SendResult, error) {
+	return a.CreateSessionWithOptions(ctx, credential, text, provider.StartOptions{Title: title})
+}
+
+// CreateSessionWithOptions opens a new session on the site with its first message and optional parameters (such as
+// target Model); a site that cannot answers UNAVAILABLE.
+func (a *Adapter) CreateSessionWithOptions(ctx context.Context, credential, text string, opts provider.StartOptions) (provider.RemoteSession, provider.SendResult, error) {
 	sc, ok := a.site.impl.(siteSessionCreator)
 	if !ok {
 		return provider.RemoteSession{}, provider.SendResult{}, &provider.Error{Code: provider.CodeUnavailable}
 	}
-	return sc.createSession(ctx, a, credential, title, text)
+	return sc.createSession(ctx, a, credential, text, opts)
 }
 
 func (a *Adapter) Name() string       { return a.site.Provider }

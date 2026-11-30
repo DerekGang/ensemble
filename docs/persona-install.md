@@ -47,6 +47,14 @@ Multiple Google accounts signed in to the same browser can now be paired and dri
   (`Gemini · Name (email)`) across pairing candidates, Home, Overview card, Accounts list, account details, and
   `club_agents_list` (which also exposes `email` and filters by email via `query`), including existing upgraded
   accounts.
+- **Gemini model discovery, account default model, and per-task / per-message model selection.** Each Gemini account
+  can read its available models and current selection from the page's model picker (`bard-mode-menu-button`, e.g.
+  `Hydrogen`, `Carbon`, `Pro`) via `club.accounts.models` or the account page's **Refresh models** button, configure a
+  per-account **Default model** (`default_model`), and pass `model` explicitly in `club_agent_start` (Task mode) or
+  `club_agent_send` / `agentsrc.send`. When a target model applies, Ensemble switches the model picker after entering
+  Task mode and verifies the selection before sending; if the model is missing, disabled, or fails to stick, it refuses
+  with `MODEL_UNAVAILABLE` instead of silently sending with the wrong model. `club_agents_list` surfaces
+  `default_model`, `current_model`, and selectable `available_models`.
 
 No new permissions or configuration fields are added.
 
