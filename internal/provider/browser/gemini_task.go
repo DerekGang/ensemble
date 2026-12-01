@@ -73,6 +73,7 @@ func (geminiSite) createSession(ctx context.Context, a *Adapter, credential, tex
 	model := strings.TrimSpace(opts.Model)
 	var r struct {
 		Error        string `json:"error"`
+		Cause        string `json:"cause"`
 		Sent         bool   `json:"sent"`
 		Clicked      bool   `json:"clicked"`
 		Answered     bool   `json:"answered"`
@@ -97,8 +98,15 @@ func (geminiSite) createSession(ctx context.Context, a *Adapter, credential, tex
 		return provider.RemoteSession{}, provider.SendResult{}, geminiError(r.Error)
 	case "task mode":
 		return provider.RemoteSession{}, provider.SendResult{}, &provider.Error{Code: provider.CodeTaskMode}
-	case "busy", "not sent":
-		// Nothing went out: it can be started again.
+	case "busy":
+		// Nothing went out: retryable browser busy, not an upstream Gemini failure.
+		return provider.RemoteSession{}, provider.SendResult{}, &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
+	case "not sent":
+		// Nothing went out: it can be started again. Classify page/selector timeouts as BROWSER_BUSY rather than
+		// swallowing them into a generic UPSTREAM_ERROR.
+		if isBrowserTimeoutOrBusy(r.Cause) {
+			return provider.RemoteSession{}, provider.SendResult{}, &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
+		}
 		return provider.RemoteSession{}, provider.SendResult{}, &provider.Error{Code: provider.CodeUpstreamError, Retryable: true}
 	default:
 		if !r.Sent {
@@ -166,7 +174,9 @@ func geminiStartTaskScriptFor(target geminiAccountTarget, title, text string, at
 
 // geminiStartTaskScriptWithModelFor opens a new conversation for target (/u/<n>/app with strict email verification and
 // index drift healing for multi-account bindings), switches it to 任务 mode, selects model (when non-empty) and
-// verifies both Task mode and model before sending text as its first message.
+// verifies both Task mode and model before sending text as its first message. Gemini Tasks run asynchronously on
+// Google's backend, so starting a new task switches the existing tab directly to /app without opening extra tabs or
+// clicking stop, while remembering prior conversation IDs so the new task ID is never confused with an earlier one.
 func geminiStartTaskScriptWithModelFor(target geminiAccountTarget, title, text, model string, at int64) string {
 	args, _ := json.Marshal(map[string]any{
 		"text":         text,
@@ -187,10 +197,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const T0 = Date.now();
 const left = () => Math.max(0, ARGS0.budgetMs - (Date.now() - T0));
 const norm = t => String(t || "").replace(/\s+/g, " ").trim();
-const onGemini = async () => /^https:\/\/gemini\.google\.com\//.test(String(await Promise.resolve().then(() => page.url()).catch(() => "")));
 const busy = () => page.evaluate((stop) => !!document.querySelector(stop), STOP).catch(() => false);
 const waitIdle = async (ms) => {
-  const end = Date.now() + Math.min(ms, left());
+  const end = Date.now() + Math.min(Math.max(0, ms), left());
   while (await busy()) {
     if (Date.now() >= end) return false;
     await sleep(1000);
@@ -204,9 +213,21 @@ let resolvedAuthUser = null;
 // Steps 1 to 3 type nothing: whatever fails there (a page that does not load, no composer, wrong account) did not send.
 const prep = await (async () => {
 try {
-// 1. Not under an answer being written in this tab.
-if ((await onGemini()) && !(await waitIdle(30000))) return { error: "busy" };
-// 2. A new conversation in the target account.
+// 1. Remember the conversation currently open in this tab before navigating away. Gemini Tasks execute
+// asynchronously on Google's backend, so switching this same tab directly to /app does not interrupt an earlier
+// running task and avoids leaking extra Chromium tabs. Never click STOP.
+const prevConvIDs = new Set();
+const noteConvID = (raw) => {
+  const id = String(raw || "").replace(/^c_/, "").trim();
+  if (id) prevConvIDs.add(id);
+};
+const noteConvFromURL = (u) => {
+  const m = String(u || "").match(/\/app\/([A-Za-z0-9_-]{8,})/);
+  if (m && m[1]) noteConvID(m[1]);
+};
+noteConvFromURL(await Promise.resolve().then(() => page.url()).catch(() => ""));
+noteConvFromURL(await page.evaluate(() => String(location.pathname || "")).catch(() => ""));
+// 2. Navigate directly to a new conversation in the target account on the same tab.
 if (ARGS0.scoped) {
   const acct = await __ensureGeminiAccount(page, ARGS0.targetEmail, ARGS0.authUser, "/app", false);
   if (!acct || acct.error) return { error: (acct && acct.error) || "auth" };
@@ -214,6 +235,7 @@ if (ARGS0.scoped) {
 } else {
   await page.goto("https://gemini.google.com/app");
   await page.waitForLoadState("domcontentloaded").catch(() => {});
+  await __waitGeminiReady(page, 5000);
 }
 const signedIn = await page.evaluate(([wantEmail, wantAuthUser]) => {
 %s
@@ -242,6 +264,34 @@ const look = () => page.evaluate(([sel, query, queryText]) => {
   };
 }, [SEL, QUERY, QUERY_TEXT]);
 await page.waitForSelector("loc=css:" + SEL, { state: "visible", timeout: 15000 });
+// Verify we actually left any previous conversation (clean /app route, zero prior turns, composer ready).
+let initial = await look();
+if (/\/app\/[A-Za-z0-9_-]{8,}/.test(initial.path) || initial.turns > 0) {
+  noteConvFromURL(initial.path);
+  const freshURL = ARGS0.scoped && resolvedAuthUser !== null && resolvedAuthUser >= 0
+    ? ("https://gemini.google.com/u/" + resolvedAuthUser + "/app")
+    : "https://gemini.google.com/app";
+  await page.goto(freshURL);
+  await page.waitForLoadState("domcontentloaded").catch(() => {});
+  await __waitGeminiReady(page, 5000);
+  await page.waitForSelector("loc=css:" + SEL, { state: "visible", timeout: 15000 });
+  initial = await look();
+  if (/\/app\/[A-Za-z0-9_-]{8,}/.test(initial.path) || initial.turns > 0) {
+    noteConvFromURL(initial.path);
+    return { error: "not sent", cause: "stale conversation route" };
+  }
+}
+// Also snapshot task IDs already saved before this start so an earlier task with identical prompt text is never taken
+// as the newly created task if Gemini delays updating location.pathname.
+const priorStarted = await page.evaluate(([k, lk]) => {
+%s
+%s
+  try {
+    const list = JSON.parse(__readScoped(k, lk) || "[]");
+    return Array.isArray(list) ? list.map(t => t && t.id).filter(Boolean) : [];
+  } catch (x) { return []; }
+}, [STARTED_KEY, LEGACY_STARTED_KEY]).catch(() => []);
+for (const id of priorStarted) noteConvID(id);
 // 3. 任务 mode, or nothing.
 let mode = await taskMode();
 for (let i = 0; i < 10 && mode === "missing" && left() > 0; i++) {
@@ -268,13 +318,14 @@ if (ARGS0.model) {
   // Selecting a model must not silently drop Task mode.
   if ((await taskMode()) !== "on") return { error: "task mode", mode: "lost" };
 }
-return { look, selectedModel };
+return { look, selectedModel, prevConvIDs: [...prevConvIDs] };
 } catch (e) {
   return { error: "not sent", cause: String((e && e.message) || e) };
 }
 })();
 if (prep.error) return prep;
 const look = prep.look;
+const prevConvIDs = new Set(prep.prevConvIDs || []);
 let selectedModel = prep.selectedModel || "";
 // 4. Type and send.
 const settle = async () => {
@@ -358,15 +409,18 @@ const keep = (id) => page.evaluate(([k, lk, e, max]) => {
     __writeScoped(k, JSON.stringify(list));
   } catch (x) {}
 }, [STARTED_KEY, LEGACY_STARTED_KEY, { id, at: ARGS0.at, title: ARGS0.title }, ARGS0.max]).catch(() => {});
-const pathID = async () => ((await look()).path.match(/\/app\/([A-Za-z0-9_-]{8,})/) || [])[1] || "";
+const pathID = async () => {
+  const id = ((await look()).path.match(/\/app\/([A-Za-z0-9_-]{8,})/) || [])[1] || "";
+  return (id && !prevConvIDs.has(id)) ? id : "";
+};
 let kept = "";
-for (let i = 0; i < 10 && !kept && left() > 0; i++) {
+for (let i = 0; i < 20 && !kept && left() > 0; i++) {
   kept = await pathID();
   if (!kept) await sleep(500);
 }
 if (kept) await keep(kept);
-const answered = await waitIdle(Math.min(ARGS0.answerWaitMs, left() - 8000));
-const found = await page.evaluate(async ([want, since]) => {
+const answered = await waitIdle(Math.min(ARGS0.answerWaitMs, Math.max(0, left() - 8000)));
+const found = await page.evaluate(async ([want, since, prevList]) => {
 %s
   const n = t => String(t || "").replace(/\s+/g, " ").trim();
   // The turn with this text, made since the start (since: 0 for any); "" when there is none.
@@ -377,18 +431,31 @@ const found = await page.evaluate(async ([want, since]) => {
     return t ? String(t[0][1] || "") : "";
   };
   try {
+    const skip = new Set((prevList || []).map(s => String(s || "").replace(/^c_/, "").trim()).filter(Boolean));
+    const mainId = String(__mainID() || "").replace(/^c_/, "").trim();
+    if (mainId) skip.add(mainId);
     const conv = (String(location.pathname).match(/\/app\/([A-Za-z0-9_-]{8,})/) || [])[1] || "";
-    if (conv) return { conv, turn: await turnOf(conv, 0) };
-    // The address does not show the new task yet: the most recent task with this turn made since the start (an
-    // older task with the same text, still running, is not it).
-    const recent = (await __allTasks(5)).sort((a, b) => b.at - a.at);
+    if (conv && !skip.has(conv)) return { conv, turn: await turnOf(conv, 0) };
+    // The address does not show the new task yet: the most recent task (or newly created chat before sidebar
+    // reclassifies it as a task) with this turn made since the start (an older task with the same text, still
+    // running, or the main/previous conversation, is not it).
+    const seen = new Set();
+    const recent = [];
+    const taskList = await __allTasks(5).catch(() => []);
+    const chatList = await __tasks([1], 5).catch(() => []);
+    for (const c of [...taskList, ...chatList]) {
+      if (!c || !c.id || seen.has(c.id) || skip.has(c.id)) continue;
+      seen.add(c.id);
+      recent.push(c);
+    }
+    recent.sort((a, b) => b.at - a.at);
     for (const c of recent) {
       const turn = await turnOf(c.id, since);
       if (turn) return { conv: c.id, turn };
     }
   } catch (e) {}
   return { conv: "", turn: "" };
-}, [want, ARGS0.at - 120000]).catch(() => ({ conv: "", turn: "" }));
+}, [want, ARGS0.at - 120000, [...prevConvIDs]]).catch(() => ({ conv: "", turn: "" }));
 const conv = found.conv || kept;
 if (conv && conv !== kept) await keep(conv);
 const out = { sent: true, clicked, answered, id: found.turn || "", conversation: conv };
@@ -396,7 +463,7 @@ if (selectedModel) out.model = selectedModel;
 if (resolvedAuthUser !== null) out.authUser = resolvedAuthUser;
 return out;
 `, args, target.startedKey, geminiStartedKey, geminiComposerSel, geminiSendSel, geminiStopSel, geminiQuerySel, geminiQueryTextSel, geminiTaskModeSel,
-		geminiTaskModeJS, geminiEnsureAccountHelpersJS(), geminiModelPickerHelpersJS(), geminiHumanCheckJS, geminiAccountInfoJS, geminiAccountInfoJS, geminiStorageJS, geminiPrelude)
+		geminiTaskModeJS, geminiEnsureAccountHelpersJS(), geminiModelPickerHelpersJS(), geminiHumanCheckJS, geminiAccountInfoJS, geminiAccountInfoJS, geminiStorageJS, geminiAccountInfoJS, geminiStorageJS, geminiPrelude)
 }
 
 // geminiStartedTasks is the started tasks the page answered, by id (the first, newest, of an id kept twice).

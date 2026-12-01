@@ -107,10 +107,23 @@ func TestGeminiStartTaskScriptRefusesWithoutTaskMode(t *testing.T) {
 	}
 }
 
-func TestGeminiStartTaskScriptRefusesWhileAnAnswerIsWritten(t *testing.T) {
-	r := runGeminiScript(t, geminiStartTaskScript("t", "hello", 1), geminiPage{Href: geminiConv, BusyLooks: 1000})
-	if r.Value["error"] != "busy" || r.called("goto") != 0 {
-		t.Fatalf("%+v", r)
+// Starting a new task while the current tab still displays a running task (STOP button mounted) switches directly to
+// /app in the same tab without waiting for idle or clicking STOP, remembers the prior conversation id, and starts the
+// new task cleanly.
+func TestGeminiStartTaskScriptSwitchesDirectlyFromBusyTaskWithoutClickingStop(t *testing.T) {
+	r := runGeminiScript(t, geminiStartTaskScript("t", "hello", 1), geminiPage{
+		Href: geminiConv, Turns: []string{"earlier"}, BusyLooks: 1000, ClickTakes: true, NewID: "task_new_12345678", Record: "r_new",
+	})
+	if r.Value["sent"] != true || r.Value["conversation"] != "task_new_12345678" || r.Value["id"] != "r_new" {
+		t.Fatalf("start from busy tab = %+v", r)
+	}
+	if r.called("goto https://gemini.google.com/app") != 1 {
+		t.Fatalf("expected direct navigation to /app: %v", r.Calls)
+	}
+	for _, c := range r.Calls {
+		if strings.Contains(c, geminiStopSel) || strings.Contains(c, "停止") || strings.Contains(strings.ToLower(c), "stop") {
+			t.Fatalf("must never click STOP on previous running task: %v", r.Calls)
+		}
 	}
 }
 
@@ -162,7 +175,8 @@ func TestGeminiCreateSession(t *testing.T) {
 		{map[string]any{"error": "auth"}, provider.CodeAuthFailed},
 		{map[string]any{"error": "human check"}, provider.CodeHumanCheck},
 		{map[string]any{"error": "http 429"}, provider.CodeRateLimited},
-		{map[string]any{"error": "busy"}, provider.CodeUpstreamError},
+		{map[string]any{"error": "busy"}, provider.CodeBrowserBusy},
+		{map[string]any{"error": "not sent", "cause": "page.waitForSelector: Timeout 15000ms exceeded"}, provider.CodeBrowserBusy},
 		{map[string]any{"error": "not sent", "clicked": true}, provider.CodeUpstreamError},
 		// Possibly gone, but not named: not reported as a failure to start again.
 		{map[string]any{"sent": false, "clicked": true}, provider.CodeStartUnconfirmed},
@@ -317,5 +331,190 @@ func TestGeminiListSessionsScriptReadsStartedTasks(t *testing.T) {
 	r = runGeminiScript(t, fd.gotReqs[0].Script, geminiPage{Href: geminiConv, Storage: map[string]string{geminiStartedKey: `{"id":"x"}`}})
 	if s, ok := r.Value["started"].([]any); !ok || len(s) != 0 {
 		t.Fatalf("list script = %+v", r.Value)
+	}
+}
+
+// Regression: starting a second and third task while an earlier long-running Gemini Task is still active (STOP button
+// mounted) in the primary tab switches directly to /u/<n>/app in the SAME tab (never opening task.newPage() and never
+// clicking STOP), keeps Carbon selected without reopening the model menu, preserves all started tasks in scoped
+// localStorage, and returns the exact new task IDs (never prevConvID).
+func TestGeminiStartTaskConsecutiveStartsWhilePreviousTaskRunning(t *testing.T) {
+	a := New(SiteGeminiTasks, nil)
+	cred := EncodeCredential(Credential{MachineID: "mac-1", AccountEmail: "owner@example.com", AuthUser: intPtr(0)})
+	target := a.geminiTarget(cred)
+
+	storage := map[string]string{
+		target.startedKey: `[{"id":"task_first_00001","at":1796000000000,"title":"First running task"}]`,
+	}
+
+	// Start task #2 while task #1 is still running (busy=true) in the primary tab on /u/0/app/task_first_00001.
+	// Also simulate task #2 itself staying busy (long-running, answered=false) after being sent.
+	r2 := runGeminiModelHarness(t, geminiStartTaskScriptWithModelFor(target, "Second task", "audit memory usage", "Carbon", 1796000060000), geminiModelEnv{
+		Slots:          map[int]geminiModelSlot{0: {Email: "owner@example.com", Name: "Owner", SignedIn: true}},
+		InitialHref:    "https://gemini.google.com/u/0/app/task_first_00001",
+		Turns:          []string{"first task prompt"},
+		MainBusy:       true,
+		WithNewPage:    true, // even when task.newPage is available, start must stay in the same tab
+		MainBusyOnSend: true,
+		CurrentModel:   "Carbon",
+		Models: []geminiModelTestOpt{
+			{ID: "hydrogen", Name: "Hydrogen"},
+			{ID: "carbon", Name: "Carbon"},
+		},
+		NewID:   "task_second_0002",
+		Record:  "r_second",
+		Storage: storage,
+	})
+	if r2.Value["sent"] != true || r2.Value["conversation"] != "task_second_0002" || r2.Value["id"] != "r_second" ||
+		r2.Value["model"] != "Carbon" || r2.Value["authUser"] != float64(0) || r2.Value["answered"] != false {
+		t.Fatalf("second start while first running failed: %+v (calls=%v)", r2.Value, r2.Calls)
+	}
+	if r2.MainHref != "https://gemini.google.com/u/0/app/task_second_0002" {
+		t.Fatalf("primary tab should now be on second task: mainHref=%q calls=%v", r2.MainHref, r2.Calls)
+	}
+	for _, c := range r2.Calls {
+		if c == "task.newPage" || strings.HasPrefix(c, "temp:") {
+			t.Fatalf("must not open a new tab when starting consecutive task: %v", r2.Calls)
+		}
+		if strings.Contains(c, geminiStopSel) || strings.Contains(c, "停止") {
+			t.Fatalf("must not click STOP on previous running task: %v", r2.Calls)
+		}
+		if strings.Contains(c, "bard-mode-menu-button") {
+			t.Fatalf("should not reopen model menu when already on Carbon: %v", r2.Calls)
+		}
+	}
+
+	// Start task #3 consecutively while task #2 is still busy in the primary tab.
+	r3 := runGeminiModelHarness(t, geminiStartTaskScriptWithModelFor(target, "Third task", "check benchmarks", "Carbon", 1796000120000), geminiModelEnv{
+		Slots:        map[int]geminiModelSlot{0: {Email: "owner@example.com", Name: "Owner", SignedIn: true}},
+		InitialHref:  r2.MainHref,
+		Turns:        r2.Turns,
+		MainBusy:     true,
+		WithNewPage:  true,
+		CurrentModel: "Carbon",
+		Models: []geminiModelTestOpt{
+			{ID: "hydrogen", Name: "Hydrogen"},
+			{ID: "carbon", Name: "Carbon"},
+		},
+		NewID:   "task_third_00003",
+		Record:  "r_third",
+		Storage: r2.Storage,
+	})
+	if r3.Value["sent"] != true || r3.Value["conversation"] != "task_third_00003" || r3.Value["model"] != "Carbon" {
+		t.Fatalf("third consecutive start failed: %+v (calls=%v)", r3.Value, r3.Calls)
+	}
+	for _, c := range r3.Calls {
+		if c == "task.newPage" || strings.HasPrefix(c, "temp:") {
+			t.Fatalf("third start must not open a new tab: %v", r3.Calls)
+		}
+	}
+	var started []geminiStarted
+	if err := json.Unmarshal([]byte(r3.Storage[target.startedKey]), &started); err != nil || len(started) != 3 ||
+		started[0].ID != "task_third_00003" || started[1].ID != "task_second_0002" || started[2].ID != "task_first_00001" {
+		t.Fatalf("started tasks storage = %s (%v)", r3.Storage[target.startedKey], err)
+	}
+}
+
+// Regression: starting a new task must strictly exclude prevConvID (and prior started task IDs) so an earlier task
+// with identical prompt text is never misattributed as the new task, and if navigation stays stuck on the old
+// conversation route even after retry it fails closed before typing anything.
+func TestGeminiStartTaskNeverReturnsPreviousConvIDAndRefusesStuckRoute(t *testing.T) {
+	a := New(SiteGeminiTasks, nil)
+	cred := EncodeCredential(Credential{MachineID: "mac-1", AccountEmail: "owner@example.com", AuthUser: intPtr(0)})
+	target := a.geminiTarget(cred)
+
+	// 1. New URL never updates (NewID="") and sidebar only lists the previous running task (same prompt within since).
+	// Because prevConvID is remembered before leaving, conversation must remain "" (never task_first_00001).
+	atMs := int64(1796000060000)
+	noReuse := runGeminiModelHarness(t, geminiStartTaskScriptWithModelFor(target, "Dup prompt", "same prompt", "Carbon", atMs), geminiModelEnv{
+		Slots:        map[int]geminiModelSlot{0: {Email: "owner@example.com", SignedIn: true}},
+		InitialHref:  "https://gemini.google.com/u/0/app/task_first_00001",
+		Turns:        []string{"same prompt"},
+		MainBusy:     true,
+		CurrentModel: "Carbon",
+		Models:       []geminiModelTestOpt{{ID: "carbon", Name: "Carbon"}},
+		NewID:        "",
+		Record:       "r_old_dup",
+		RecordAtSec:  atMs / 1000,
+		SidebarTasks: []geminiTask{
+			{ID: "task_first_00001", Title: "First", At: atMs},
+		},
+		Storage: map[string]string{
+			target.startedKey: `[{"id":"task_first_00001","at":1796000000000,"title":"First"}]`,
+		},
+	})
+	if noReuse.Value["sent"] != true || noReuse.Value["conversation"] != "" {
+		t.Fatalf("must never return prevConvID when new URL is missing: val=%+v", noReuse.Value)
+	}
+
+	// 2. If page stays permanently stuck on the old conversation route even after retry, fail closed before typing.
+	stuck := runGeminiModelHarness(t, geminiStartTaskScriptWithModelFor(target, "Stuck", "do not send here", "Carbon", atMs), geminiModelEnv{
+		Slots:            map[int]geminiModelSlot{0: {Email: "owner@example.com", SignedIn: true}},
+		InitialHref:      "https://gemini.google.com/u/0/app/old_task_123456",
+		Turns:            []string{"old prompt"},
+		MainBusy:         true,
+		StickyAlwaysGoto: true,
+		CurrentModel:     "Carbon",
+		Models:           []geminiModelTestOpt{{ID: "carbon", Name: "Carbon"}},
+	})
+	if stuck.Value["error"] != "not sent" || stuck.Value["cause"] != "stale conversation route" || len(stuck.Turns) != 1 {
+		t.Fatalf("expected stale route refusal before typing: val=%+v turns=%v calls=%v", stuck.Value, stuck.Turns, stuck.Calls)
+	}
+	for _, c := range stuck.Calls {
+		if c == "type" || strings.HasPrefix(c, "sent:") {
+			t.Fatalf("typed/sent into stuck old conversation: %v", stuck.Calls)
+		}
+	}
+}
+
+// Regression: if a navigation to /app initially leaves the tab on an earlier conversation route, prep re-navigates to
+// /app and never mistakes the old conversation id for the new task; if Gemini has not updated location.pathname yet
+// after sending and temporarily lists the new task under sidebar plain chats ([1]), found locates it via MaZiqc [1]
+// while respecting the start timestamp and skipping main and prevConvID.
+func TestGeminiStartTaskStaleRouteRecoveryAndSidebarPlainChatFallback(t *testing.T) {
+	a := New(SiteGeminiTasks, nil)
+	cred := EncodeCredential(Credential{MachineID: "mac-1", AccountEmail: "owner@example.com", AuthUser: intPtr(0)})
+	target := a.geminiTarget(cred)
+
+	// 1. First goto sticks on the previous task URL with existing turns: prep retries /app and starts a fresh task.
+	staleRes := runGeminiModelHarness(t, geminiStartTaskScriptWithModelFor(target, "Fresh task", "run check", "Carbon", 1796000060000), geminiModelEnv{
+		Slots:           map[int]geminiModelSlot{0: {Email: "owner@example.com", SignedIn: true}},
+		InitialHref:     "https://gemini.google.com/u/0/app/old_task_123456",
+		Turns:           []string{"old prompt"},
+		MainBusy:        true,
+		StickyFirstGoto: true,
+		InitialExpanded: true,
+		CurrentModel:    "Carbon",
+		Models:          []geminiModelTestOpt{{ID: "carbon", Name: "Carbon"}},
+		NewID:           "fresh_task_9999",
+		Record:          "r_fresh",
+	})
+	if staleRes.Value["sent"] != true || staleRes.Value["conversation"] != "fresh_task_9999" || staleRes.MenuExpanded {
+		t.Fatalf("stale route recovery failed: val=%+v menuExpanded=%v calls=%v", staleRes.Value, staleRes.MenuExpanded, staleRes.Calls)
+	}
+
+	// 2. URL does not update after send (NewID="") and sidebar temporarily lists the new task under [1] (plain chats).
+	atMs := int64(1796000060000)
+	chatFallback := runGeminiModelHarness(t, geminiStartTaskScriptWithModelFor(target, "Lagged URL task", "deploy check", "Carbon", atMs), geminiModelEnv{
+		Slots:        map[int]geminiModelSlot{0: {Email: "owner@example.com", SignedIn: true}},
+		InitialHref:  "https://gemini.google.com/u/0/app/old_task_123456",
+		Turns:        []string{"old prompt"},
+		MainBusy:     true,
+		CurrentModel: "Carbon",
+		Models:       []geminiModelTestOpt{{ID: "carbon", Name: "Carbon"}},
+		NewID:        "",
+		Record:       "r_lag1",
+		RecordAtSec:  atMs / 1000,
+		SidebarChats: []geminiTask{
+			{ID: "old_task_123456", Title: "Old task", At: atMs + 2000},
+			{ID: "main_chat_000001", Title: "Main", At: atMs + 1000},
+			{ID: "new_task_in_chat1", Title: "Lagged URL task", At: atMs + 500},
+		},
+		Storage: map[string]string{
+			geminiMainKey: "main_chat_000001",
+		},
+	})
+	if chatFallback.Value["sent"] != true || chatFallback.Value["conversation"] != "new_task_in_chat1" || chatFallback.Value["id"] != "r_lag1" {
+		t.Fatalf("sidebar [1] fallback failed: val=%+v calls=%v", chatFallback.Value, chatFallback.Calls)
 	}
 }

@@ -25,6 +25,25 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.19 adds
+
+- **Fix consecutive Gemini task starts failing with `UPSTREAM_ERROR` while an earlier task is still running.**
+  Previously, `club.sessions.start` waited 30 seconds in `waitIdle(30000)` and aborted with `{ error: "busy" }`
+  whenever a previously started long-running Gemini Task was still active in the account's browser tab (with
+  Gemini's stop button mounted), mapping `"busy"` to a misleading `UPSTREAM_ERROR`.
+  - Because Gemini Tasks run asynchronously on Google's backend, `club.sessions.start` now records the prior
+    conversation IDs (`prevConvID` from the current URL/pathname plus previously started task IDs) and switches
+    directly to `/u/<n>/app` (or `/app`) in the same tab—without opening extra Chromium tabs or clicking stop—so
+    consecutive tasks start cleanly with minimal memory overhead.
+  - Hardens new-task preparation and discovery: verifies the tab left the previous conversation (retrying `/app`
+    navigation once and failing closed before typing if still stuck), strictly excludes `prevConvID` and `__mainID()`
+    when detecting the new task ID, checks sidebar plain-chat listings (`[1]`) as a fallback when Gemini delays
+    updating `location.pathname`, closes any lingering expanded model menu when already on the target model, and
+    broadens Gemini's stop-button selector (`gem-icon-button.stop button`) across locales.
+  - Maps `"busy"` and pre-send page/selector timeouts to retryable `BROWSER_BUSY` instead of generic `UPSTREAM_ERROR`.
+
+No new permissions or configuration fields are added.
+
 ## What 0.7.18 adds
 
 - **Fix Gemini model picker mismatch and filter Thinking level items.** Gemini's redesigned model menu combines model
