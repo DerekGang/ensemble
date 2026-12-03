@@ -876,22 +876,6 @@ func (a *Adapter) Machine(credential string) (string, string) {
 // a non-read tab lease on the account's slot so it never clobbers an active send or gets closed by a concurrent
 // tab recycle.
 func (a *Adapter) OpenForUser(ctx context.Context, credential string) error {
-	if a.driver == nil {
-		return &provider.Error{Code: provider.CodeUpstreamError}
-	}
-	cred, err := ParseCredential(credential)
-	if err != nil {
-		return err
-	}
-	baseSlot, leaseKey := a.slotLeaseKey(cred)
-	a.tabs.bind(leaseKey, cred, baseSlot)
-	slot := a.activeSlot(cred, baseSlot)
-	lease, err := a.tabs.begin(ctx, leaseKey, false)
-	if err != nil {
-		return &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
-	}
-	failed := true
-	defer func() { a.tabs.endWithState(lease, failed, false, false, true) }()
 	targetURL := a.site.AppURL
 	if a.site.Provider == SiteGeminiTasks.Provider {
 		target := a.geminiTarget(credential)
@@ -899,15 +883,44 @@ func (a *Adapter) OpenForUser(ctx context.Context, credential string) error {
 			targetURL = geminiAppURL(target.effectivePrefix(nil), "")
 		}
 	}
+	return a.openURLForUser(ctx, credential, targetURL)
+}
+
+// openURLForUser opens targetURL (a page of this site) in the account's tab and brings it to the front, as
+// OpenForUser does: nothing on the page is clicked or typed.
+func (a *Adapter) openURLForUser(ctx context.Context, credential, targetURL string) error {
 	uJSON, _ := json.Marshal(targetURL)
-	script := fmt.Sprintf(`
+	_, err := a.openScriptForUser(ctx, credential, fmt.Sprintf(`
 await page.goto(%s);
 await page.waitForLoadState("domcontentloaded").catch(() => {});
 if (typeof page.bringToFront === "function") {
   await page.bringToFront().catch(() => {});
 }
 return { opened: true };
-`, uJSON)
+`, uJSON))
+	return err
+}
+
+// openScriptForUser runs script (one that only navigates the account's tab and brings it to the front) under a
+// non-read lease, so it waits for a send on that tab and is never recycled, and answers what the script returned
+// ("" when it returned nothing readable).
+func (a *Adapter) openScriptForUser(ctx context.Context, credential, script string) (string, error) {
+	if a.driver == nil {
+		return "", &provider.Error{Code: provider.CodeUpstreamError}
+	}
+	cred, err := ParseCredential(credential)
+	if err != nil {
+		return "", err
+	}
+	baseSlot, leaseKey := a.slotLeaseKey(cred)
+	a.tabs.bind(leaseKey, cred, baseSlot)
+	slot := a.activeSlot(cred, baseSlot)
+	lease, err := a.tabs.begin(ctx, leaseKey, false)
+	if err != nil {
+		return "", &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
+	}
+	failed := true
+	defer func() { a.tabs.endWithState(lease, failed, false, false, true) }()
 	runOpen := func(s string) (RunResult, error) {
 		return a.driver.Run(ctx, RunRequest{
 			MachineID: cred.MachineID,
@@ -926,16 +939,16 @@ return { opened: true };
 		}
 	}
 	if err != nil {
-		return classifyDriverError(ctx, err)
+		return "", classifyDriverError(ctx, err)
 	}
 	if strings.TrimSpace(res.Error) != "" {
 		if isBrowserTimeoutOrBusy(res.Error) {
-			return &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
+			return "", &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
 		}
-		return &provider.Error{Code: provider.CodeUpstreamError, Retryable: true}
+		return "", &provider.Error{Code: provider.CodeUpstreamError, Retryable: true}
 	}
 	failed = false
-	return nil
+	return scriptValue(res.Output), nil
 }
 
 // classifyDriverError separates browser script/channel timeouts and busy waits (CodeBrowserBusy) and ego-browser
