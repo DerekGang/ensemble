@@ -309,7 +309,7 @@ func (t *tools) mcpAudit(space *core.Space, acct protocol.Account, level core.Co
 }
 
 func (t *tools) mcpDescribe(ctx context.Context, p wire.ConnectorCallParams) (wire.ConnectorDescribeResult, error) {
-	unattended := isUnattended(p.Track, p.TrackKind)
+	unattended := isUnattended(p.Track, p.TrackKind, string(p.OriginDeviceID))
 	if unattended {
 		space, err := t.club.Space(ctx, core.DefaultSpace)
 		if err == nil {
@@ -361,7 +361,7 @@ type mcpConnectOutcome struct {
 }
 
 func (t *tools) mcpDo(ctx context.Context, p wire.ConnectorDoParams) (wire.ConnectorCallResult, error) {
-	unattended := isUnattended(p.Track, p.TrackKind)
+	unattended := isUnattended(p.Track, p.TrackKind, string(p.OriginDeviceID))
 	if unattended {
 		return wire.ConnectorCallResult{}, protocol.Invalid("后台无人值守任务不能调用需要手机确认的 " + p.Name)
 	}

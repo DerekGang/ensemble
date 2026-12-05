@@ -134,7 +134,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 	describe := func(name string, args any, track string) (wire.ConnectorDescribeResult, error) {
 		raw, _ := json.Marshal(args)
 		var res wire.ConnectorDescribeResult
-		err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: name, Args: raw, TrackKind: track}, &res)
+		err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: name, Args: raw, TrackKind: track, OriginDeviceID: attendedOrigin}, &res)
 		return res, err
 	}
 	n := 0
@@ -143,7 +143,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		n++
 		var res wire.ConnectorCallResult
 		err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: name, Args: raw,
-			RequestID: "r-mcp-" + name + "-" + string(rune('a'+n)), TrackKind: track}, &res)
+			RequestID: "r-mcp-" + name + "-" + string(rune('a'+n)), TrackKind: track, OriginDeviceID: attendedOrigin}, &res)
 		return res.Text, err
 	}
 	type listed struct {

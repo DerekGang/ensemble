@@ -189,7 +189,7 @@ func (t *tools) driveTarget(ctx context.Context, accountID string, unattended bo
 }
 
 func (t *tools) driveDescribe(ctx context.Context, p wire.ConnectorCallParams) (wire.ConnectorDescribeResult, error) {
-	unattended := isUnattended(p.Track, p.TrackKind)
+	unattended := isUnattended(p.Track, p.TrackKind, string(p.OriginDeviceID))
 	var a driveArgs
 	if err := args(p.Args, &a); err != nil {
 		return wire.ConnectorDescribeResult{}, err
@@ -334,7 +334,7 @@ func driveBindInput(a driveArgs) (drive.BindInput, error) {
 
 func (t *tools) driveDo(ctx context.Context, p wire.ConnectorDoParams) (wire.ConnectorCallResult, error) {
 	// The checks again: the account's level, the e-mail addresses and the files may have changed since the card.
-	unattended := isUnattended(p.Track, p.TrackKind)
+	unattended := isUnattended(p.Track, p.TrackKind, string(p.OriginDeviceID))
 	var a driveArgs
 	if err := args(p.Args, &a); err != nil {
 		return wire.ConnectorCallResult{}, err

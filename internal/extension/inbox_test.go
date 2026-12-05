@@ -695,8 +695,11 @@ func TestInboxManifestRules(t *testing.T) {
 			t.Errorf("the Inbox connector must give the assistant no tools of its own: %q", c)
 		}
 	}
-	if len(inbox.ConfirmAlways) != 0 || !slices.Equal(club.ConfirmAlways, []string{"club_agent_repo_authorize", "club_agent_repo_bind", "club_agent_action_resolve",
-		"club_drive_bind", "club_drive_sync_in", "club_drive_pull_out", "club_agent_mcp_connect"}) {
+	if len(inbox.ConfirmAlways) != 0 || !slices.Equal(club.ConfirmAlways, []string{
+		toolSend, toolStart, toolInterrupt,
+		toolRepoAuthorize, toolRepoBind, toolActionResolve,
+		toolDriveBind, toolDriveIn, toolDriveOut, toolMCPConnect,
+	}) {
 		t.Errorf("confirm_always: club %v, inbox %v", club.ConfirmAlways, inbox.ConfirmAlways)
 	}
 	if d := m.Configuration.Properties["inbox_conversations"].Default; d != false {
@@ -1359,8 +1362,9 @@ func TestManifestAsksForNotifyAndTheHubBuild(t *testing.T) {
 		}
 	}
 	// v0.6.0 (build 202611160608) is the first stable hub with the catalog capability, fallback, inbox_item pages
-	// and push_level; 0.7.26 raises it to builds from 2026-12-01, which know the assistant.events permission and route
-	// assistant.event to a conversation_id (nwverse/persona#18969, merged 2026-11-30).
+	// and push_level; origin_device_id reached connector call context in 202611281436; 0.7.26 raises the floor to
+	// builds from 2026-12-01, which also know the assistant.events permission and route assistant.event to a
+	// conversation_id (nwverse/persona#18969, merged 2026-11-30).
 	if m.Engines.Persona != ">=202612010000" || m.Engines.Protocol != 1 {
 		t.Errorf("engines: %+v", m.Engines)
 	}

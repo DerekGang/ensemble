@@ -143,13 +143,13 @@ func TestDriveToolsGatedAndEndToEnd(t *testing.T) {
 	describe := func(name string, args any, track string) (wire.ConnectorDescribeResult, error) {
 		raw, _ := json.Marshal(args)
 		var res wire.ConnectorDescribeResult
-		err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: name, Args: raw, TrackKind: track}, &res)
+		err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: name, Args: raw, TrackKind: track, OriginDeviceID: attendedOrigin}, &res)
 		return res, err
 	}
 	do := func(name string, args any, track string) (string, error) {
 		raw, _ := json.Marshal(args)
 		var res wire.ConnectorCallResult
-		err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: name, Args: raw, RequestID: "r-" + name, TrackKind: track}, &res)
+		err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: name, Args: raw, RequestID: "r-" + name, TrackKind: track, OriginDeviceID: attendedOrigin}, &res)
 		return res.Text, err
 	}
 
@@ -288,7 +288,7 @@ func TestDriveRefsRefuseAnotherGoogleAccount(t *testing.T) {
 		"root_folder_id = 1AbCdEfGhIjKlMnOp\ntoken = {\"access_token\":\"a\"}\n"), 0o600)
 	raw, _ := json.Marshal(map[string]any{"rclone_config_path": conf, "remote": "gd"})
 	var res wire.ConnectorCallResult
-	if err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: toolDriveBind, Args: raw, RequestID: "b"}, &res); err != nil {
+	if err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: toolDriveBind, Args: raw, RequestID: "b", OriginDeviceID: attendedOrigin}, &res); err != nil {
 		t.Fatal(err)
 	}
 	space, _ := club.Space(context.Background(), core.DefaultSpace)
@@ -298,7 +298,7 @@ func TestDriveRefsRefuseAnotherGoogleAccount(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(src, "a.go"), []byte("package a"), 0o644)
 	raw, _ = json.Marshal(map[string]any{"binding_id": bds[0].ID, "source_dir": src, "account_id": acctID})
 	var desc wire.ConnectorDescribeResult
-	err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: toolDriveIn, Args: raw}, &desc)
+	err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: toolDriveIn, Args: raw, OriginDeviceID: attendedOrigin}, &desc)
 	if err == nil || !strings.Contains(err.Error(), "不是同一个") {
 		t.Fatalf("a Drive of bob was offered to ada's Gemini: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestDriveRefsRefuseAnotherGoogleAccount(t *testing.T) {
 	_ = space
 	raw, _ = json.Marshal(map[string]any{"session_key": kWait, "text": "x",
 		"drive_refs": []drive.Ref{{BindingID: bds[0].ID, Snapshot: "20200101-000000-abcdef"}}})
-	if err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: toolSend, Args: raw}, &desc); err == nil {
+	if err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: toolSend, Args: raw, OriginDeviceID: attendedOrigin}, &desc); err == nil {
 		t.Fatal("drive_refs to another account accepted")
 	}
 }

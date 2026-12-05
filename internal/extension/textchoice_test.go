@@ -41,11 +41,11 @@ func TestReplyTextChoiceReadInspectResolve(t *testing.T) {
 		switch method {
 		case "describe":
 			var res wire.ConnectorDescribeResult
-			err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: name, Args: raw}, &res)
+			err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: name, Args: raw, OriginDeviceID: attendedOrigin}, &res)
 			return res.Action.Name + "\n" + res.Summary, err
 		case "do":
 			var res wire.ConnectorCallResult
-			err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: name, Args: raw, RequestID: reqID}, &res)
+			err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: name, Args: raw, RequestID: reqID, OriginDeviceID: attendedOrigin}, &res)
 			return res.Text, err
 		}
 		var res wire.ConnectorCallResult

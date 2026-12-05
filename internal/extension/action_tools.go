@@ -143,7 +143,7 @@ func (t *tools) actionInspect(ctx context.Context, raw json.RawMessage) (wire.Co
 }
 
 func (t *tools) actionResolveDescribe(ctx context.Context, p wire.ConnectorCallParams) (wire.ConnectorDescribeResult, error) {
-	unattended := isUnattended(p.Track, p.TrackKind)
+	unattended := isUnattended(p.Track, p.TrackKind, string(p.OriginDeviceID))
 	var a actionResolveArgs
 	if err := args(p.Args, &a); err != nil {
 		return wire.ConnectorDescribeResult{}, err
@@ -296,7 +296,7 @@ func actionResolveSummary(acct protocol.Account, sess protocol.Session, snap *co
 }
 
 func (t *tools) actionResolveDo(ctx context.Context, p wire.ConnectorDoParams) (wire.ConnectorCallResult, error) {
-	unattended := isUnattended(p.Track, p.TrackKind)
+	unattended := isUnattended(p.Track, p.TrackKind, string(p.OriginDeviceID))
 	var a actionResolveArgs
 	if err := args(p.Args, &a); err != nil {
 		return wire.ConnectorCallResult{}, err
@@ -335,7 +335,7 @@ func (t *tools) actionResolveDo(ctx context.Context, p wire.ConnectorDoParams) (
 		space.RecordAudit(core.AuditEntry{AccountID: sess.AccountID, SessionKey: sess.SessionKey, Tool: toolActionResolve,
 			Operation: core.OpSend, Level: level, Verdict: core.Confirm, Guard: "action_confirm_always",
 			Reason: "text_choice_confirmed_by_owner_" + decision})
-		if err := t.authorizeAndAuditSessionWrite(ctx, space, sess, level, core.OpSend, false, p.RequestID, toolActionResolve, reply); err != nil {
+		if err := t.authorizeAndAuditSessionWrite(ctx, space, sess, level, core.OpSend, false, p.RequestID, toolActionResolve, reply, nil, nil); err != nil {
 			return wire.ConnectorCallResult{}, err
 		}
 		out, err := t.sendAuthorized(ctx, space, sess, reply, p.RequestID, "已选「"+optionLabel(snap, decision)+"」，作为回复发出。")
@@ -385,7 +385,7 @@ func (t *tools) actionResolveDo(ctx context.Context, p wire.ConnectorDoParams) (
 }
 
 func (t *tools) actionApproveSafeDescribe(ctx context.Context, p wire.ConnectorCallParams) (wire.ConnectorDescribeResult, error) {
-	unattended := isUnattended(p.Track, p.TrackKind)
+	unattended := isUnattended(p.Track, p.TrackKind, string(p.OriginDeviceID))
 	var a actionApproveSafeArgs
 	if err := args(p.Args, &a); err != nil {
 		return wire.ConnectorDescribeResult{}, err
@@ -420,7 +420,7 @@ func (t *tools) actionApproveSafeDescribe(ctx context.Context, p wire.ConnectorC
 }
 
 func (t *tools) actionApproveSafeDo(ctx context.Context, p wire.ConnectorDoParams) (wire.ConnectorCallResult, error) {
-	unattended := isUnattended(p.Track, p.TrackKind)
+	unattended := isUnattended(p.Track, p.TrackKind, string(p.OriginDeviceID))
 	var a actionApproveSafeArgs
 	if err := args(p.Args, &a); err != nil {
 		return wire.ConnectorCallResult{}, err

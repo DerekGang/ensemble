@@ -168,7 +168,7 @@ func TestActionToolsStatusListReadInspectAndSafeWhitelistFlow(t *testing.T) {
 	doAction := func(name string, payload any, reqID string) (string, error) {
 		raw, _ := json.Marshal(payload)
 		var res wire.ConnectorCallResult
-		err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: name, Args: raw, RequestID: reqID}, &res)
+		err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: name, Args: raw, RequestID: reqID, OriginDeviceID: attendedOrigin}, &res)
 		return res.Text, err
 	}
 
@@ -252,12 +252,12 @@ func TestActionApproveSafeHardDeniesDangerousCommandsEvenAtAuto(t *testing.T) {
 
 	raw, _ := json.Marshal(map[string]any{"session_key": kWait, "card_fingerprint": dangerCard.Fingerprint})
 	var desc wire.ConnectorDescribeResult
-	if err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: toolActionApproveSafe, Args: raw}, &desc); err == nil ||
+	if err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: toolActionApproveSafe, Args: raw, OriginDeviceID: attendedOrigin}, &desc); err == nil ||
 		!strings.Contains(err.Error(), "未通过安全只读白名单") || !strings.Contains(err.Error(), "club_agent_action_resolve") {
 		t.Fatalf("approve_safe describe MUST refuse dangerous command, got %+v %v", desc, err)
 	}
 	var doRes wire.ConnectorCallResult
-	if err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: toolActionApproveSafe, Args: raw, RequestID: "r-danger"}, &doRes); err == nil ||
+	if err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: toolActionApproveSafe, Args: raw, RequestID: "r-danger", OriginDeviceID: attendedOrigin}, &doRes); err == nil ||
 		!strings.Contains(err.Error(), "未通过安全只读白名单") || !strings.Contains(err.Error(), "club_agent_action_resolve") {
 		t.Fatalf("approve_safe do MUST refuse dangerous command, got %+v %v", doRes, err)
 	}
@@ -274,7 +274,7 @@ func TestActionApproveSafeHardDeniesDangerousCommandsEvenAtAuto(t *testing.T) {
 	}
 
 	// Interactive club_agent_action_resolve describe builds phone confirmation card with exact live command & fingerprint.
-	if err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: toolActionResolve, Args: resolveRaw}, &desc); err != nil {
+	if err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: toolActionResolve, Args: resolveRaw, OriginDeviceID: attendedOrigin}, &desc); err != nil {
 		t.Fatalf("action_resolve describe: %v", err)
 	}
 	if !strings.Contains(desc.Action.Name, "允许") || !strings.Contains(desc.Summary, dangerCard.Command) || !strings.Contains(desc.Summary, dangerCard.Fingerprint) {
@@ -283,7 +283,7 @@ func TestActionApproveSafeHardDeniesDangerousCommandsEvenAtAuto(t *testing.T) {
 
 	// After owner confirms on phone (deny), actions.do clicks Don't allow and records Confirm audit (Bypass=false).
 	denyRaw, _ := json.Marshal(map[string]any{"session_key": kWait, "decision": "deny", "card_fingerprint": dangerCard.Fingerprint})
-	if err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: toolActionResolve, Args: denyRaw, RequestID: "r-deny-1"}, &doRes); err != nil {
+	if err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: toolActionResolve, Args: denyRaw, RequestID: "r-deny-1", OriginDeviceID: attendedOrigin}, &doRes); err != nil {
 		t.Fatalf("action_resolve deny do: %v", err)
 	}
 	if !strings.Contains(doRes.Text, "已拒绝") || !strings.Contains(doRes.Text, `"decision":"deny"`) {

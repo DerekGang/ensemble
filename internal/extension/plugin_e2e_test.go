@@ -150,14 +150,14 @@ func TestPluginBehindTheAssistantGates(t *testing.T) {
 		raw, _ := json.Marshal(args)
 		var res wire.ConnectorDescribeResult
 		err := h.Call("connector.actions.describe", wire.ConnectorCallParams{Contribution: Connector, Name: name, Args: raw,
-			TrackKind: trackKind}, &res)
+			TrackKind: trackKind, OriginDeviceID: attendedOrigin}, &res)
 		return res, err
 	}
 	doAs := func(trackKind, requestID, name string, args any) (string, error) {
 		raw, _ := json.Marshal(args)
 		var res wire.ConnectorCallResult
 		err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: name, Args: raw,
-			RequestID: requestID, TrackKind: trackKind}, &res)
+			RequestID: requestID, TrackKind: trackKind, OriginDeviceID: attendedOrigin}, &res)
 		return res.Text, err
 	}
 	describe := func(name string, args any) (wire.ConnectorDescribeResult, error) { return describeAs("", name, args) }

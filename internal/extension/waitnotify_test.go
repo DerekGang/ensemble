@@ -317,7 +317,7 @@ func TestWaitingTellsTheSendingConversationThroughTheHub(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"session_key": kRun, "text": "下载公开数据"})
 	var res wire.ConnectorCallResult
 	if err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: toolSend, Args: raw,
-		RequestID: "r-wait-1", ConversationID: "conv_origin"}, &res); err != nil {
+		RequestID: "r-wait-1", ConversationID: "conv_origin", OriginDeviceID: attendedOrigin}, &res); err != nil {
 		t.Fatal(err)
 	}
 	fg.mu.Lock()
@@ -390,7 +390,7 @@ func TestWaitingAfterResolveTellsTheResolvingConversation(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"session_key": kWait, "decision": "deny", "card_fingerprint": "gcf1_first"})
 	var res wire.ConnectorCallResult
 	if err := h.Call("connector.actions.do", wire.ConnectorDoParams{Contribution: Connector, Name: toolActionResolve, Args: raw,
-		RequestID: "r-resolve-1", ConversationID: "conv_resolver"}, &res); err != nil {
+		RequestID: "r-resolve-1", ConversationID: "conv_resolver", OriginDeviceID: attendedOrigin}, &res); err != nil {
 		t.Fatal(err)
 	}
 	next := downloadCard("gcf1_next")
