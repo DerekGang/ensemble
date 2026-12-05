@@ -181,7 +181,9 @@ func (h *inbox) rows(ctx context.Context, withKind bool) ([]cachedRow, error) {
 		return out, nil
 	}
 	cfg := h.cfg()
+	activeKeys := make(map[string]struct{}, len(chats))
 	for _, c := range chats {
+		activeKeys[c.sess.SessionKey] = struct{}{}
 		r, err := h.row(ctx, space, c, since, cfg)
 		if err != nil {
 			return nil, err
@@ -191,6 +193,13 @@ func (h *inbox) rows(ctx context.Context, withKind bool) ([]cachedRow, error) {
 		}
 		out = append(out, r)
 	}
+	h.mu.Lock()
+	for k := range h.cache {
+		if _, ok := activeKeys[k]; !ok {
+			delete(h.cache, k)
+		}
+	}
+	h.mu.Unlock()
 	return out, nil
 }
 
@@ -285,8 +294,8 @@ func (h *inbox) row(ctx context.Context, space *core.Space, c chat, since int64,
 	return r, nil
 }
 
-// thingOf is the row of a chat: msgs are its newest messages, oldest first, with the sends not echoed yet (Local) at
-// the end. The second answer is the choices the newest reply ends with (the extension's Inbox page draws them).
+// thingOf is the row of a chat: msgs are its newest messages, oldest first, with the sends not echoed yet (Local)
+// among them by time. The second answer is the choices the newest reply ends with (the extension's Inbox page draws them).
 func thingOf(c chat, msgs []protocol.Message, since int64, cfg inboxConfig) (wire.ConnectorInboxThing, []option, string) {
 	s, acct := c.sess, c.acct
 	name := accountNameWithEmail(acct)

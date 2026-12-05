@@ -25,6 +25,300 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.39 adds
+
+- **ChatGPT favicon icons and Work / Chat / Dots badges.** ChatGPT Work (`chatgpt_work`), ChatGPT Chat (`chatgpt_chat`),
+  and ChatGPT Dots (`dots`, when no custom Dot picture is set) now ship bundled offline ChatGPT favicon PNG tiles
+  (`internal/names/tiles/dots.png`, `chatgpt_work.png`, `chatgpt_chat.png`, rendered from `chatgpt.com`'s official
+  blossom `favicon.svg` in white on `#0D0D0D`, with circular-safe corner badges — an amber briefcase for Work and a blue
+  chat bubble for Chat) instead of brown 「工」 / navy 「聊」 letter tiles or a remote Contentful cloud URL. A Dot's own
+  custom avatar (e.g. a scaled WebP or public URL) still takes precedence.
+- **Clear Work / Chat / Dots distinction across Persona UI without changing Persona App.** On account list rows
+  (`我的 AI 助手` and `账号`), where each `row` has a single `Badge` occupied by account status (`正常` / `要处理` / …),
+  ChatGPT rows display their mode in `row.Value` (`工作` / `聊天` / `Dots`, English `Work` / `Chat` / `Dots`) right
+  beside the status badge in addition to the favicon corner badge. On surfaces with an open badge slot — the Home
+  account detail `header.Badges`, the `账号` detail `服务` row, and the `添加账号` rows — they carry native colored
+  `wire.Badge` pills (`amber` / `blue` / `teal` on UI v6+, `neutral` tone on older apps).
+- No new permissions or configuration fields.
+
+## What 0.7.38 adds
+
+- **Agent sources as plugins.** Providers are now one core interface (`provider.Provider`) plus named optional
+  capabilities the core discovers with `provider.As` (a type assertion and the provider's own declaration); every
+  built-in provider declares exactly the capabilities it had, so they all behave as before. A separate program that
+  speaks the plugin protocol (JSON-RPC 2.0 over its stdin and stdout, `pluginsdk`, protocol version 1) is a provider
+  too: put it with its `plugin.json` in `<extension data directory>/plugins/<name>/` and restart the extension, and
+  its accounts are paired from the add-account page's new "插件 / Plugins" group. A plugin can declare only quota,
+  confirm_send, live_state, turn_state, interrupt, start, models, history and credential_refresh; it cannot take a
+  built-in provider's name, has no way to call Ensemble or the hub, gets only the credential of the account a call is
+  about, and every write still passes the assistant-control levels, follow leases, guards and the hub's
+  confirmations. On Linux with Landlock its program is confined to the system's own directories and its plugin
+  directory (it cannot read the extension's data, keys or `~/.persona`); elsewhere it runs unconfined with a
+  warning and an "未隔离 / Not isolated" badge, or not at all with `PERSONAL_AGENT_CLUB_PLUGIN_SANDBOX=required`.
+  See `docs/plugins.md`; `examples/plugins/echo-agent` is a complete plugin.
+- With no plugin installed nothing changes. No new permissions or configuration fields.
+
+## What 0.7.37 adds
+
+- **A send that never went out shows where it was sent, and says it failed.** `agentsrc.messages` and
+  `club_agent_read` put the sends not echoed yet (`local:<client id>`) among the session's messages by time, on the
+  page whose time they fall in, instead of after the newest message: a failed send of last week no longer sits at the
+  bottom of the chat looking as if it had just gone out. A failed one (`local.status: "failed"`, `local.error` its
+  code) also carries a second text block (`kind: "send_failed"`) that says 「⚠️ 发送失败：这条消息没有发出去…」, so an
+  app that does not read `local.status` yet still shows it as not sent; `club_agent_read` gives `local_status`,
+  `local_error` and `local_note` instead of that block. A send the owner cancelled is no longer listed.
+- `agentsrc.delete_message` also removes a failed send (what `club.outbox.dismiss` does), so the app's Delete takes a
+  failed message out of the chat; a send already cancelled, sent or still unconfirmed is refused as before.
+- **A send that fails with nobody waiting is told.** A send that fails after its sender had its answer (a send that
+  goes out after a restart, an unconfirmed send the service or a later check finds not delivered) wakes the Persona
+  conversation that handed the session work (`assistant.event`, key `ensemble.send_failed:<client id>`), or alerts
+  the phone without the message's words when there is none. It is never sent again by itself.
+- No new permissions.
+
+## What 0.7.36 adds
+
+- **ChatGPT Work and ChatGPT chat, next to Dots.** One ChatGPT login is now three entries: **ChatGPT Dots** (as
+  before), **ChatGPT 工作 / Work** (`chatgpt_work`, the conversations of chatgpt.com's 工作 / Work mode, listed as
+  tasks) and **ChatGPT 聊天 / Chat** (`chatgpt_chat`, the plain chats). Once a Dots account syncs, the two new entries
+  are added once with its credential and its assistant control; one the owner removes is not added again (they can
+  also be paired by hand like any browser account). `club_agent_start` opens a new conversation in the entry's own
+  mode and `club_agent_send` continues one; both take `model` (Work: `GPT-6.2 Sol`, `GPT-6.2 Astra`…; chat: `6 Pro`,
+  `6.2 Thinking`… or a slug such as `gpt-6-pro`). A model the mode does not offer, or that the page's picker does not
+  then show, refuses the start before anything is typed; it never falls back to the other mode or another model.
+- The three entries never list the same session (Work is `conversation_origin=tpp`, chat has no origin, Dots are not
+  conversations at all) and a read of another entry's conversation answers not found. They share one tab on the
+  computer (one slot, one lease, counted once against the resident tab budget), and every read stays on the
+  chatgpt.com page the tab shows, so they do not reload each other's page (#46).
+- ChatGPT throttles its conversation list on its own, far below what the account may send (live: the list answered
+  429 for hours while `/wham/usage` showed the account allowed at 0% and a conversation still read fine). So the
+  entries no longer depend on it: each reads it at most every 10 minutes (backing off 10→20→…→60 minutes after a 429),
+  and in between learns new conversations from the links the page's own sidebar already shows, looking each new one
+  up once by its id (not throttled) to tell Work from chat. The page no longer retries a 429 by itself, and reads
+  send the page's device id (without it the list answers 429 at once).
+- A start knows its new conversation without any list: from the page's address (`/c/<id>`), the `conversation_id`
+  the send's own answer streams back, or the new link in the sidebar (Work mode may keep its address for a while).
+  Once the page shows it, the start is sent even if the message does not read back yet, and the entry lists it at
+  once. Only a real conversation id (a UUID) counts: chat mode first routes a new conversation to a placeholder
+  `/c/local-…`, and a start that saw nothing else answers `START_UNCONFIRMED` rather than a made-up session.
+- A 429 on a read (ChatGPT's lists, a conversation, the models; Dots' list and rooms) is a read's own limit
+  (`provider.Error.ReadLimit`): it no longer shows the account as exhausted nor refuses `club_agent_start` /
+  `club_agent_send` with 「额度已用尽」. A 429 on a send still does. A sync skips only the session whose read was
+  throttled (the others are read) and records no account error for it; after one, the login's background reads ask
+  nothing for 2 minutes, so a burst does not keep ChatGPT's throttle tripped. A start asked for by the owner retries
+  its model lookup once instead.
+- Unread (0.7.35): ChatGPT's own conversations expose no unread mark, so the Work and Chat entries keep
+  `platform_unread` unknown and never clear anything in ChatGPT; only Ensemble's own `unread` moves for them. Dots, on
+  the same login and tab, keeps its rooms' marks as before.
+- No new permissions or configuration fields.
+
+## What 0.7.35 adds
+
+- **Two unread states per conversation, and a setting for how they follow each other.** Each conversation now keeps
+  Ensemble's own unread count (as before) next to the unread state the service's own app shows, read in the same list
+  request a sync already makes — Open Lark keeps a chat's local read position next to Feishu's the same way:
+  - Gemini: each conversation's and task's unread badge (`MaZiqc` row index 6, `[null, 1]` while unread).
+  - ChatGPT Dots: the room preview's `last_read_at` against its newest item (`include_room_preview=true`).
+  - Claude Duet: a sidebar channel's `new-dot`, with its `unread_count` (the main chat is not read).
+  - Grok Bot: each bot's `unreadCount` (`ListGrokBotAgentStatuses`), on its main session.
+  - Muse: a side chat row's `hasUnread`.
+  - ChatGPT chats, Cue (Manus), Groq and muse2api keep no unread state of their own; theirs stays unknown.
+- `club_agents_list` shows both: `unread` (Ensemble's), `platform_unread` and `platform_unread_since` (the service's,
+  left out while unknown), each account's `platform_unread` support (`read_and_clear`, `read`, `none`) and the
+  mode in force (`unread_sync`); `agentsrc.sessions` carries `platformUnreadCount` / `platformUnreadAtMs`.
+- **New setting 「未读状态怎么和各 AI 网页/App 同步」 (`unread_sync`)**: `two_way` (default), `platform_to_ensemble`,
+  `ensemble_to_platform`, `independent`. Two-way is the default because the owner asked for one unread state across
+  Ensemble and the apps, and the clearing it adds is light: only for a conversation the service shows unread when it
+  was read in Ensemble (`mark_read` or a send), one request from the signed-in page (Gemini `MUAZcd` on
+  `unread_metadata`, Dots `POST …/rooms/<room>/read`, Duet `POST …/channels/<chan>/mark_read`, Grok Bot
+  `SetGrokBotAgentClientState {markRead}`; Muse, which has no read call, opens the thread page once), at most one
+  every 10 seconds and 60 an hour per account, never a message sent, a conversation changed or a page reloaded over
+  and over. A read on the service clears Ensemble's unread only for what had come by the time the list read it; a
+  newer reply stays unread. Muse is read from the thread's own page, so a sync's read clears Muse's mark itself and
+  Muse's "read" is never taken as the owner's.
+- The store adds `agent_sessions.platform_unread` / `platform_unread_at` without a schema version bump: 0.7.34 and older still
+  open it (its rows read "unknown" again until the next list).
+- No new permissions.
+
+## What 0.7.33 adds
+
+- **Muse approvals in its status panel reach Persona's approval card.** Muse's permission requests (a command for its
+  computer, a site, a message to send) wait in the right-hand status panel's 批准 / Approvals tab, not in the chat, and
+  were never seen. The panel (collapsed to its drag handle, `hatch-status-panel-*`) is now opened on its approvals tab,
+  collapsed details expanded, and each pending approval read as a structured card: command, kind, summary,
+  `card_fingerprint` and the safe-command verdict, like Gemini tasks. The session shows as waiting (「等确认」), a side
+  chat whose row says it needs approval too, so `club_agent_read` / `club_agent_action_inspect` return
+  `pending_action` and Persona asks on the phone.
+- `club_agent_action_resolve` clicks that approval's own 允许 (allow once, never 始终允许 / always allow) or 拒绝
+  after checking its fingerprint again; with several approvals it clicks only the one whose fingerprint matches,
+  paging a deck of them when the panel shows one at a time. Opening the panel and switching its tab never click a
+  decision, and a sync opens it only when a count or "needs approval" says one waits.
+- When no card is recognized, `club_agent_action_inspect`'s `page_buttons` now also carries `status_panel`: the
+  panel's subtree (data-testid, role, aria-*, data-state, button labels) for diagnosis.
+- No new permissions or configuration fields.
+
+## What 0.7.28 adds
+
+- **A Gemini account paired before multi-account support is found on its own `/u/<n>`.** A legacy Gemini account
+  pinned to the Google e-mail it was paired as used to be read on the browser's default account (`/u/0`) only, so once
+  another Google account signed in first in the same browser (the pinned one moving to `/u/1`, `/u/2`, …) it was
+  reported as signed out. It is now looked up by e-mail across `/u/0`…`/u/7` like accounts added since, the index it
+  was found on is kept for its next runs, and reads, sends, new tasks, the remote computer, models, quota and
+  connector settings all go to that index; a page of any other account is still refused. Its tab space and stored
+  conversation ids are unchanged.
+- An empty slot between signed-in accounts (`/u/1` signed out of, `/u/2` signed in) no longer stops discovery or the
+  lookup early, and the account e-mail and name are read from localized account buttons (Chinese
+  `Google 账号：…`, full-width brackets, name and e-mail on separate lines) as well as the English one.
+- No new permissions or configuration fields.
+
+## What 0.7.27 adds
+
+- **The conversation that handles a card hears of the next one.** `club_agent_action_resolve` and
+  `club_agent_action_approve_safe` on a page card now record the calling conversation as the session's origin (0.7.26
+  recorded it only for `club_agent_start`, `club_agent_send` and a reply-text choice), so the session's next waiting
+  card is told to that conversation with `assistant.event` rather than as a phone alert.
+- No new permissions or configuration fields.
+
+## What 0.7.26 adds
+
+- **A session waiting for confirmation is told at once.** When a session turns to waiting (a confirmation card on
+  its page, a permission or choice card), the Persona conversation that handed it the work (`club_agent_start`,
+  `club_agent_send`, or a choice sent back with `club_agent_action_resolve`: the calling conversation's id the hub puts
+  on `tools.call`) is woken with the hub's `assistant.event` (severity `warning`, key
+  `ensemble.waiting:<session_key>`). The event carries `session_key`, the session's title, the card's summary (and
+  command or options when the page could be read), `card_fingerprint`, `safe_eligible` and the `todo_id` the work was
+  handed with. A session no conversation handed work to (active within the last 6 hours), or whose conversation is gone
+  (`not_found`), or when `assistant.events` is not granted, gets a phone alert through the hub's notify route instead
+  (the service's name only, nothing of the chat). Each `card_fingerprint` is told once; a waiting state whose card
+  could not be read is told once until the session leaves waiting; a card handled and followed by a new one is told
+  again. Origins and what was told are kept in `wait-notify.json` in the extension's data directory.
+  - **New permission `assistant.events`**: an upgrade asks for consent again.
+  - `engines.persona` is now `>=202612010000`: hubs built from 2026-12-01 know `assistant.events` and route
+    `assistant.event` to a `conversation_id` (nwverse/persona#18969, merged 2026-11-30). An older hub refuses the
+    install, since it does not know the permission.
+
+## What 0.7.25 adds
+
+- **Choices at the end of a reply are a pending action.** Muse's web page draws its quick replies as plain lines at
+  the end of its answer (no buttons: checked live on 2026-12-03, `club_agent_action_inspect` saw only its toolbar
+  icons). Such a list — `A：…／B：…`, or now also 2–6 bare short lines right after a line that asks for a choice
+  ("你点一下想怎么弄就行") — is returned by `club_agent_read` and `club_agent_action_inspect` as
+  `pending_action` `{kind: "choice", source: "reply_text", options, card_fingerprint: "tcf1_…"}` for any account.
+  `club_agent_action_resolve` with `decision: "option:N"` sends that option back into the chat as the owner's reply
+  (phone confirmation, the session's send guards, and the fingerprint re-checked against the latest reply). The Inbox
+  buttons and the task panel's 等你确认 read the same lists.
+- The task panel keeps nothing when the hub gave it nowhere to report (no `todos.write`).
+- No new permissions or configuration fields.
+
+## What 0.7.24 adds
+
+- **Ensemble work on Persona's to-do panel.** Work the Persona assistant hands an account (`club_agent_start`,
+  `club_agent_send`) is one run on a to-do, reported through the hub's generic external-run binding
+  (`PUT /api/v1/todos/{id}/external-run`, nwverse/persona#16160): 启动中 / 工作中（its latest line）/ 等你确认 / 启动失败 /
+  已停止（额度用尽、登录过期、电脑离线、账号已暂停…）/ 完成. Both tools take an optional `todo_id` to put the run on
+  the assistant's own task; otherwise one to-do per session is made and reused while it is open. A terminal run is
+  final; the next dispatch to the session links a new run. Needs the hub's `todos_v2`; without it (or without the
+  scope) the panel turns itself off. New setting `task_panel` (default on); runs are kept in `task-panel.json` in the
+  extension's data directory.
+  - **New permission `todos.write`**: an upgrade asks for consent again.
+- **An old unconfirmed send no longer blocks its chat.** Before a write to a session with an unconfirmed send,
+  Ensemble syncs that session at once, asks the provider when it can confirm, and looks for the message (whitespace
+  folded) among the chat's own messages: found, it is sent; still not found after 2 minutes, it is closed as failed
+  (`UNCONFIRMED_SETTLED`, never sent again) and the new message goes out. Only a new message with the same text as an
+  unconfirmed one stays blocked (the duplicate the guard is for). No more "Sync now" on the account page.
+- **Muse's cards, like Gemini's.** Permission cards (approve a Google sign-in, …: an allow / deny pair) and choice
+  cards (text buttons after the owner's last message) are read with `club_agent_action_inspect`, returned by
+  `club_agent_read` whenever Muse spoke last, and resolved with `club_agent_action_resolve` (`allow`, `deny`, or
+  `option:N` for a choice card; fingerprint re-checked right before the click; phone confirmation as before). A card
+  in Muse's main chat marks the session `waiting` at every sync, so the to-do panel shows 等你确认. When no card is
+  recognized, `club_agent_action_inspect` lists the buttons it saw (`page_buttons`) for diagnosis.
+
+## What 0.7.23 adds
+
+Fixes three defects a polling loop over Gemini Tasks hit.
+
+- **`club_agent_read` no longer loses a long answer silently.** The Gemini page used to cut the newest oversized answer
+  to 10000 UTF-16 units with no flag (and drop older answers that did not fit) while `has_more` stayed `false`.
+  - The page now reads oversized answers in byte-bounded parts (at most 8 extra runs per sync, resuming on the next
+    sync from what is already stored; a stored partial is checked against the live text before it is continued).
+    Dots and the other sites mark a cut message `truncated` instead of slicing it silently.
+  - Each message carries `id`, `chars` and, when not whole, `truncated`, `total_chars`, `next_offset`; a message
+    still incomplete at the source says `incomplete_at_source`. New optional params `max_chars`, `message_id`,
+    `offset`; the result says `has_more_text` when some message can be continued with `message_id` +
+    `offset=next_offset`. `has_more` keeps its meaning (older turns).
+  - The store never replaces a full message with a later truncated capture. The runtime relay marks a cut tool result
+    with `[truncated]`.
+- **Two Gemini accounts no longer cross.** Legacy (unscoped) Gemini credentials are pinned on first sync to the Google
+  account they were paired as (`pinned_email`, written with an atomic vault compare-and-put); every Gemini script path
+  (list, read, send, start, pending actions, computer, quota, models, MCP settings) fails closed with an account
+  mismatch instead of reading another signed-in account, and a legacy tab no longer stays on `/u/1+`. Pairing a Gemini
+  account without discovering it first is refused. Note: each account has its own `main` session titled «Gemini»;
+  compare sessions by `session_key`.
+- **`club_agents_list` is lighter and precise.** `title` and the follow lease's `session_title` are capped at 120 字
+  (`title_truncated: true`); Gemini sidebar titles longer than 80 字 (a first message, not a name) show the started
+  task's title or the first line cut to 40 字. New optional `session_keys` (up to 200, exact, combined with `provider`
+  and `query`) answers only those sessions and lists keys not in your view under `missing_session_keys`.
+- No new permissions or configuration fields.
+
+## What 0.7.22 adds
+
+- **Remote MCP connectors, GitHub's official remote MCP first** (`https://api.githubcopilot.com/mcp/`): let a cloud
+  agent read and write the owner's repositories live instead of carrying a snapshot through Drive. See
+  [remote-mcp.md](remote-mcp.md) for the Provider × Remote MCP matrix and its sources.
+  - New tools: `club_agent_mcp_list` (read: matrix, per-account level and state; with `account_id` a read-only probe of
+    the agent's connector settings page) and `club_agent_mcp_connect` (write, in `confirm_always`, denied unattended:
+    opens the settings page in the account's browser and answers `state=needs_oauth` with the steps; never signs in,
+    never fills or asks for a token, password or client secret).
+  - `club_agent_start` / `club_agent_send` take `mcp_repos` and `mcp_server`: the message ends with the connector,
+    the repositories and an explicit "call a GitHub MCP tool first, stop if it is not connected" line for connectors
+    left idle. Refused (`state=unsupported`) for agents without remote MCP.
+  - Probes: Claude Duet (`claude.ai/customize/connectors`), Gemini (`/u/<n>/apps`), ChatGPT Dots (`chatgpt.com/plugins`)
+    in the paired browser; Cue through Manus's `GET /v2/connector.list` with its existing key. Grok Bot is guided only.
+- No new permissions or configuration fields (the probes use hosts already allowed).
+
+## What 0.7.21 adds
+
+- **Workspace / Drive Bridge (Phase 1 MVP)**: hand a local project to a Gemini Task through Google Drive, and bring
+  its results back, without either side reading the other's disk. See [drive-bridge.md](drive-bridge.md).
+  - New tools: `club_drive_list` (read), `club_drive_bind`, `club_drive_sync_in`, `club_drive_pull_out` (writes, all
+    in `confirm_always`; the card shows the dry run: file count, total size, exclusions by reason).
+  - `club_agent_start` / `club_agent_send` take `drive_refs` (`[{binding_id, snapshot}]`), refused unless the
+    binding's Google account is the target account's.
+  - Standalone: `personal-agent-club drive bind|list|sync-in|pull-out|unbind` (writes need `-yes`).
+  - rclone is an external CLI (`rclone` on `PATH`, or `$PERSONAL_AGENT_CLUB_RCLONE`); nothing new is linked in.
+- New network permissions: `www.googleapis.com`, `oauth2.googleapis.com` (rclone's Drive API and token refresh).
+  No new configuration fields.
+
+## What 0.7.20 adds
+
+- **Gemini Tasks in-page confirmation cards (`Run Command`: Allow / Don't allow), session run-status propagation, and remote approval.**
+  - **Session run-status propagation (`running` / `waiting` / `idle`)**: Gemini `MaZiqc` task states (`[2]=running`, `[3,5]=waiting`, `[4]=ready` → `idle`) are now normalized and propagated end-to-end across `provider → store → core → protocol.Session (agentsrc.sessions / agentsrc.messages) → club_agents_list / club_agent_read` instead of being dropped in `sessionView`. Sessions waiting for user confirmation surface `status: "waiting"`, `waiting_for_confirmation: true`, and any cached `pending_action_summary` / `pending_action_fingerprint`. `hNvQHb` candidate parsing also replaces raw `googleusercontent.com/action_card_content/*` placeholder URLs with an explicit pending-action marker.
+  - **Structured card inspection & anti-TOCTOU fingerprint**: `internal/provider/browser/gemini_task.go` adds read-only DOM extraction for active in-page confirmation cards (heading, command body, prompt, Allow / Don't allow buttons across English and Chinese locales) and computes a deterministic `card_fingerprint` (`gcf1_<32hex>`, bit-for-bit identical in Go and in-page JS) from session ID, action kind, and normalized command text. `ResolvePendingAction` re-verifies the live page's `card_fingerprint` right before clicking and aborts with `FINGERPRINT_MISMATCH` / `NO_PENDING_ACTION` if the card changed or disappeared.
+  - **Two-tier approval tools in Personal Agent Club**:
+    - `club_agent_action_inspect` (read tool) and `club_agent_read` (auto-probing when `status=waiting` or an action-card marker is present) expose structured `pending_action` metadata including `card_fingerprint`, `safe_eligible`, and `safe_reason`.
+    - `club_agent_action_resolve` (write action, pinned in `confirm_always` in `persona-extension.json`) lets the owner approve (`allow`) or reject (`deny`) any pending card via a Persona phone confirmation card displaying the live verified command and session. Never bypassed by `follow` or `auto`, and denied in unattended tracks.
+    - `club_agent_action_approve_safe` (write action, Go-whitelist-gated) allows auto-approving only strictly read-only, single-command, non-destructive, non-network, non-credential-reading commands vetted deterministically by Go (`core.EvaluateSafePendingAction`) with live fingerprint verification before clicking; all other commands are refused with `UNSAFE_ACTION` and directed to `club_agent_action_resolve`.
+
+No new permissions or configuration fields are added.
+
+## What 0.7.19 adds
+
+- **Fix consecutive Gemini task starts failing with `UPSTREAM_ERROR` while an earlier task is still running.**
+  Previously, `club.sessions.start` waited 30 seconds in `waitIdle(30000)` and aborted with `{ error: "busy" }`
+  whenever a previously started long-running Gemini Task was still active in the account's browser tab (with
+  Gemini's stop button mounted), mapping `"busy"` to a misleading `UPSTREAM_ERROR`.
+  - Because Gemini Tasks run asynchronously on Google's backend, `club.sessions.start` now records the prior
+    conversation IDs (`prevConvID` from the current URL/pathname plus previously started task IDs) and switches
+    directly to `/u/<n>/app` (or `/app`) in the same tab—without opening extra Chromium tabs or clicking stop—so
+    consecutive tasks start cleanly with minimal memory overhead.
+  - Hardens new-task preparation and discovery: verifies the tab left the previous conversation (retrying `/app`
+    navigation once and failing closed before typing if still stuck), strictly excludes `prevConvID` and `__mainID()`
+    when detecting the new task ID, checks sidebar plain-chat listings (`[1]`) as a fallback when Gemini delays
+    updating `location.pathname`, closes any lingering expanded model menu when already on the target model, and
+    broadens Gemini's stop-button selector (`gem-icon-button.stop button`) across locales.
+  - Maps `"busy"` and pre-send page/selector timeouts to retryable `BROWSER_BUSY` instead of generic `UPSTREAM_ERROR`.
+
+No new permissions or configuration fields are added.
+
 ## What 0.7.18 adds
 
 - **Fix Gemini model picker mismatch and filter Thinking level items.** Gemini's redesigned model menu combines model
@@ -137,9 +431,11 @@ No new permissions or extension configuration fields are added by the multi-acco
 
 The same release restores the confirmation floor and adds guarded conditional auto-confirm for the 5-level control
 model:
-- **A hard confirmation floor.** `club_agent_*` is back in the `club` connector's `confirm_always` (the pattern is now
-  the broad `club_agent_*`), so a broad `connector_gate` allow rule cannot let `confirm`-level sends, starts,
-  interrupts or repository writes skip the phone.
+- **A hard confirmation floor.** `club_agent_send`, `club_agent_start`, and `club_agent_interrupt` are pinned in the
+  `club` connector's `confirm_always` alongside the always-confirmed repository, action-resolve, Drive, and MCP
+  actions, so a broad `connector_gate` allow rule cannot let `confirm`-level sends, starts, interrupts or repository
+  writes skip the phone (`club_agent_action_approve_safe` stays outside `confirm_always`, guarded deterministically by
+  the Go read-only command whitelist).
 - **A minimum hub build that supplies the attended-client signal.** The manifest now requires
   `engines.persona >=202611281436`. Persona build numbers are UTC `YYYYMMDDHHMM`; `origin_device_id` reached connector
   call context in `ea12d32f6ffdf755781c98eb326fb876d93fa06a` at `2026-11-28 14:35:15 UTC`. The first whole build minute
@@ -524,6 +820,11 @@ The connector `club` (**让 Persona 助手使用 Ensemble** in Settings › Conn
 - Starting a new session and interrupting a turn depend on the provider; where they are not available the tool says
   so before anything is asked. `club_agents_list` says `can_start` per account; Gemini Tasks starts a task in its
   Task mode (with its remote computer), never a plain chat.
+- `club_agents_list` takes `session_keys` to answer only those sessions (keys you cannot see come back in
+  `missing_session_keys`); titles are capped at 120 字 with `title_truncated`.
+- `club_agent_read` returns each message whole by default; with `max_chars` it cuts each message and gives
+  `next_offset`, and `message_id` + `offset` continue one message. `has_more_text` says something can be continued;
+  `incomplete_at_source` says the source has not captured the whole message yet (read again later).
 - The repository writes need *可代发* like a message. `club_agent_repo_bind` only mounts repositories the Claude GitHub
   App was granted; `club_agent_repo_authorize` also adds the missing ones on GitHub (only those). Either answers
   `needs_github` with the direct link and the repositories to tick when GitHub needs the user.

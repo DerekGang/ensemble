@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -453,6 +454,45 @@ func TestSyncReadsAtMostTwentySessionsAndRotatesQuietOnes(t *testing.T) {
 	}
 }
 
+func TestSyncRotatesColdSessionsWithTwentyHotSessions(t *testing.T) {
+	e := newEnv(t, "cue")
+	ctx := context.Background()
+	e.p.sessions = sessionsOf(25, e.nowMs()-60*60_000)
+	a := e.pair(t, "fixture-credential-1")
+	for i := range 20 {
+		key := SessionKey("cue", a.AccountID, fmt.Sprintf("s%02d", i))
+		_, err := e.space.store.UpsertMessages(ctx, key, []store.Message{{
+			SessionKey: key, ExternalID: "hot", Role: protocol.RoleAssistant,
+			Blocks: []protocol.Block{protocol.TextBlock("active")}, CreateTimeMs: e.nowMs() - 5*60_000,
+		}}, e.nowMs())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cold := map[string]bool{}
+	for round := range 10 {
+		e.p.listed = nil
+		e.advance(time.Minute)
+		e.space.SyncAll(ctx)
+		if len(e.p.listed) != 20 {
+			t.Fatalf("round %d read %d sessions, want 20", round+1, len(e.p.listed))
+		}
+		seen := map[string]bool{}
+		for _, id := range e.p.listed {
+			if seen[id] {
+				t.Fatalf("round %d read session %s twice", round+1, id)
+			}
+			seen[id] = true
+			if id >= "s20" {
+				cold[id] = true
+			}
+		}
+	}
+	if len(cold) != 5 {
+		t.Fatalf("rotation reached %d of 5 cold sessions", len(cold))
+	}
+}
+
 func TestAuthFailuresBackOffAndRefreshOnce(t *testing.T) {
 	e := newEnv(t, "cue")
 	ctx := context.Background()
@@ -606,7 +646,7 @@ func TestWatchReadsTheSessionWhenTheProviderPushes(t *testing.T) {
 		t.Fatalf("read %d times", e.p.listedCount()-before)
 	}
 	page, _ := e.space.Messages(ctx, protocol.MessagesParams{SessionKey: SessionKey("grok_bot", a.AccountID, "bot/")})
-	if len(page.Messages) == 0 || page.Messages[0].ExternalID != "m3" {
+	if n := len(page.Messages); n == 0 || page.Messages[n-1].ExternalID != "m3" { // the answer after the send
 		t.Fatalf("%+v", page.Messages)
 	}
 }
@@ -711,6 +751,7 @@ func TestImportKeepsIDsSkipsBrowserAccountsAndSendsNothing(t *testing.T) {
 		t.Fatalf("%+v", list.Sessions)
 	}
 	page, _ := e.space.Messages(ctx, protocol.MessagesParams{SessionKey: key})
+	page.Messages = slices.DeleteFunc(page.Messages, func(m protocol.Message) bool { return m.Local != nil })
 	if page.Messages[0].ExternalID != "e-user" || page.Messages[0].Position != 10 || page.Messages[1].Position != 12 {
 		t.Fatalf("%+v", page.Messages)
 	}
@@ -1068,6 +1109,58 @@ func (v *verifyingQuota) Verify(ctx context.Context, cred string) (provider.Remo
 	r, err := v.scripted.Verify(ctx, cred)
 	r.Quota = []provider.QuotaReading{{Kind: "tokens", Limit: 100, Remaining: 10}}
 	return r, err
+}
+
+func TestReplaceCredentialPreservesPauseDuringVerification(t *testing.T) {
+	e := newEnv(t, "cue")
+	ctx := context.Background()
+	account := e.pair(t, "fixture-original")
+	entered, release := make(chan struct{}), make(chan struct{})
+	e.p.mu.Lock()
+	e.p.verify = func(string) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	e.p.mu.Unlock()
+
+	type result struct {
+		account protocol.Account
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		updated, err := e.space.ReplaceCredential(ctx, protocol.ReplaceCredentialParams{
+			AccountID: account.AccountID, Credential: "fixture-replacement",
+		})
+		done <- result{updated, err}
+	}()
+
+	select {
+	case <-entered:
+	case early := <-done:
+		t.Fatalf("replacement returned before verification: %v", early.err)
+	}
+	paused := true
+	updated, err := e.space.UpdateAccount(ctx, protocol.UpdateAccountParams{
+		AccountID: account.AccountID, Paused: &paused,
+	})
+	close(release)
+	got := <-done
+	if err != nil || updated.Status != protocol.AccountPaused {
+		t.Fatalf("explicit pause: status = %q, err = %v", updated.Status, err)
+	}
+	if got.err != nil || got.account.Status != protocol.AccountPaused {
+		t.Fatalf("after replacement: status = %q, err = %v", got.account.Status, got.err)
+	}
+	stored, err := e.space.Account(ctx, account.AccountID)
+	if err != nil || stored.Status != protocol.AccountPaused {
+		t.Fatalf("stored account: status = %q, err = %v", stored.Status, err)
+	}
+	cred, found, err := e.space.vault.Get(ctx, account.AccountID)
+	if err != nil || !found || cred != "fixture-replacement" {
+		t.Fatalf("replacement credential was not stored: found = %v, err = %v", found, err)
+	}
 }
 
 type controllableScripted struct {

@@ -193,8 +193,13 @@ func TestManifestConfirmFloorCoversEveryClubWrite(t *testing.T) {
 	}
 	for _, level := range []core.Control{core.ControlConfirm, core.ControlFollow, core.ControlAuto} {
 		for _, tool := range writes.Tools {
-			if !strings.HasPrefix(tool.Name, "club_agent_") {
-				t.Errorf("%s write %q escaped the club_agent_ namespace", level, tool.Name)
+			if !strings.HasPrefix(tool.Name, "club_agent_") && !strings.HasPrefix(tool.Name, "club_drive_") {
+				t.Errorf("%s write %q escaped the club_agent_/club_drive_ namespace", level, tool.Name)
+			}
+			// club_agent_action_approve_safe is intentionally excluded from confirm_always because Go's deterministic
+			// read-only command whitelist and live DOM fingerprint guard it directly (see action_tools_test.go).
+			if tool.Name == toolActionApproveSafe {
+				continue
 			}
 			if !always(tool.Name) {
 				t.Errorf("%s: a broad allow rule would bypass confirmation for %s (confirm_always %v)",
@@ -471,6 +476,10 @@ func TestFollowAutoSwitchUsesCurrentLevelLeaseBinding(t *testing.T) {
 type interruptibleEcho struct {
 	*echo.Provider
 	interrupted atomic.Int64
+}
+
+func (p *interruptibleEcho) Capabilities() []provider.Capability {
+	return append(p.Provider.Capabilities(), provider.CapInterrupt)
 }
 
 func (p *interruptibleEcho) Interrupt(context.Context, string, provider.SessionRef) error {

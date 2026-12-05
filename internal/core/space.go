@@ -52,6 +52,7 @@ type Space struct {
 	syncing        map[string]*flight[struct{}]
 	bgSyncing      map[string]bool
 	refreshing     map[string]*flight[string]
+	historySends   map[string]*historySend
 	fetchedAt      map[string]int64
 	readAt         map[string]int64 // when a sync last read each session's messages (fetchedAt also counts failed reads)
 	watching       map[string]context.CancelFunc
@@ -64,11 +65,13 @@ type Space struct {
 	burstReqSeen      map[string]int64
 	consumedReqLeases map[string]consumedLeaseEntry
 	audits            []AuditEntry
+
+	unread unreadClears // guarded by mu
 }
 
 func newSpace(name string, c *Club, st store.Store, v vault.Vault) *Space {
 	return &Space{name: name, club: c, store: st, vault: v, syncing: map[string]*flight[struct{}]{},
-		bgSyncing: map[string]bool{}, refreshing: map[string]*flight[string]{}, fetchedAt: map[string]int64{}, readAt: map[string]int64{}, watching: map[string]context.CancelFunc{},
+		bgSyncing: map[string]bool{}, refreshing: map[string]*flight[string]{}, historySends: map[string]*historySend{}, fetchedAt: map[string]int64{}, readAt: map[string]int64{}, watching: map[string]context.CancelFunc{},
 		live: map[string]*liveEntry{}, logins: map[string]*login{}, quota: map[string]*quotaState{},
 		quotaCheckedAt: map[string]int64{}}
 }
@@ -270,11 +273,52 @@ func (s *Space) Sessions(ctx context.Context) (protocol.SessionsResult, error) {
 	return out, nil
 }
 
+// Session is one session as Sessions lists it, looked up by its key with no listing limit: one of a listed account,
+// not hidden. ok is false when there is no such session.
+func (s *Space) Session(ctx context.Context, key string) (protocol.Session, bool, error) {
+	r, ok, err := s.store.Session(ctx, key)
+	if err != nil || !ok || r.IsHidden {
+		return protocol.Session{}, false, err
+	}
+	v := sessionView(r)
+	if a, ok, err := s.store.Account(ctx, r.AccountID); err == nil && ok {
+		v.Quota = s.quotaView(a, s.now())
+	}
+	return v, true, nil
+}
+
+// NormalizeSessionStatus maps a provider's raw session status (such as Gemini MaZiqc's "running", "waiting", "ready")
+// to the canonical protocol run status ("running", "waiting", "idle", or "" when unknown).
+func NormalizeSessionStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "running", "in_progress", "working":
+		return protocol.SessionStatusRunning
+	case "waiting", "waiting_for_user", "needs_attention", "pending_confirmation":
+		return protocol.SessionStatusWaiting
+	case "ready", "idle", "done", "completed":
+		return protocol.SessionStatusIdle
+	default:
+		return ""
+	}
+}
+
 func sessionView(r store.Session) protocol.Session {
-	return protocol.Session{SessionKey: r.SessionKey, AccountID: r.AccountID, Provider: r.Provider, Title: r.Title,
+	status := NormalizeSessionStatus(r.Ref["status"])
+	var pendingSummary, pendingFP string
+	if status == protocol.SessionStatusWaiting {
+		pendingSummary = strings.TrimSpace(r.Ref["pending_action_summary"])
+		pendingFP = strings.TrimSpace(r.Ref["pending_action_fingerprint"])
+	}
+	v := protocol.Session{SessionKey: r.SessionKey, AccountID: r.AccountID, Provider: r.Provider, Title: r.Title,
 		Kind: r.Kind, ParentSessionKey: r.ParentSessionKey, CanSend: r.CanSend, UnreadCount: r.UnreadCount,
 		RankTimeMs: r.RankTimeMs, AvatarURL: sessionAvatar(r), PreviewText: prefix16(r.PreviewText, previewChars),
-		PreviewIsMine: r.PreviewIsMine, OnTopRankTimeMs: r.OnTopRankTimeMs, Model: strings.TrimSpace(r.Ref["model"])}
+		PreviewIsMine: r.PreviewIsMine, OnTopRankTimeMs: r.OnTopRankTimeMs, Model: strings.TrimSpace(r.Ref["model"]),
+		Status: status, PendingActionSummary: pendingSummary, PendingActionFingerprint: pendingFP}
+	if r.PlatformUnreadKnown {
+		n := r.PlatformUnread
+		v.PlatformUnreadCount, v.PlatformUnreadAtMs = &n, r.PlatformUnreadAt
+	}
+	return v
 }
 
 // sessionAvatar is a conversation's picture on Persona's Agents page (agentsrc.sessions avatarUrl, which the hub
@@ -365,16 +409,98 @@ func (s *Space) Messages(ctx context.Context, p protocol.MessagesParams) (protoc
 	if hasMore && len(rows) > 0 {
 		page.NextCursor = encodeCursor(rows[0])
 	}
-	if before == nil {
-		local, err := s.store.LocalMessages(ctx, sess.SessionKey, s.now()-localEchoWindowMs)
-		if err != nil {
-			return protocol.MessagePage{}, err
-		}
-		for _, o := range local {
-			page.Messages = append(page.Messages, localMessage(o))
+	local, err := s.store.LocalMessages(ctx, sess.SessionKey, s.now()-localEchoWindowMs)
+	if err != nil {
+		return protocol.MessagePage{}, err
+	}
+	page.Messages = mergeLocal(page.Messages, pageLocal(local, rows, hasMore, before))
+	return page, nil
+}
+
+// pageLocal is the part of the sends not echoed yet (oldest first) that belongs to a page of stored rows (oldest
+// first): those from the page's oldest row's time on (or from the start, on the last page) and, on a page asked
+// for before a cursor, before the cursor's time. Each send so shows on exactly one page, in time with the stored
+// messages around it, however old it is: a failed send of last week is not the newest message. A send the owner
+// cancelled (agentsrc.delete_message) is not shown at all.
+func pageLocal(local []store.Outbox, rows []store.Message, hasMore bool, before *store.Cursor) []store.Outbox {
+	var out []store.Outbox
+	for _, o := range local {
+		switch {
+		case o.Status == protocol.LocalFailed && o.LastError == CodeCancelled:
+		case hasMore && len(rows) > 0 && o.CreatedAt < rows[0].CreateTimeMs:
+		case before != nil && o.CreatedAt >= before.CreateTimeMs:
+		default:
+			out = append(out, o)
 		}
 	}
-	return page, nil
+	return out
+}
+
+// mergeLocal puts the sends (oldest first) among msgs (oldest first) by time; a send goes after the stored messages
+// of its own millisecond.
+func mergeLocal(msgs []protocol.Message, local []store.Outbox) []protocol.Message {
+	if len(local) == 0 {
+		return msgs
+	}
+	out := make([]protocol.Message, 0, len(msgs)+len(local))
+	i := 0
+	for _, o := range local {
+		for i < len(msgs) && msgs[i].CreateTimeMs <= o.CreatedAt {
+			out = append(out, msgs[i])
+			i++
+		}
+		out = append(out, listedLocalMessage(o))
+	}
+	return append(out, msgs[i:]...)
+}
+
+// CodeCancelled is the error code of a send the owner cancelled before it went out (agentsrc.delete_message).
+const CodeCancelled = "CANCELLED"
+
+// listedLocalMessage is a send as agentsrc.messages lists it. A failed one carries, besides local.status "failed",
+// a second text block that says so: an app that does not read local.status yet (or a hub that drops local.error)
+// still shows it as not sent rather than as a message waiting for its answer.
+func listedLocalMessage(o store.Outbox) protocol.Message {
+	m := localMessage(o)
+	if o.Status == protocol.LocalFailed {
+		m.Blocks = append(m.Blocks, protocol.Block{Type: "text", Kind: SendFailedNoticeKind, Text: SendFailedNotice(o.LastError)})
+	}
+	return m
+}
+
+// SendFailedNoticeKind is the Kind of the block listedLocalMessage adds to a failed send.
+const SendFailedNoticeKind = "send_failed"
+
+// SendFailedNotice is the words of a failed send's notice block.
+func SendFailedNotice(code string) string {
+	why := failedSendWhy(code)
+	if why != "" {
+		why = "（" + why + "）"
+	}
+	return "⚠️ 发送失败：这条消息没有发出去，对方没有收到" + why + "。可以重新发送，或删除这条。"
+}
+
+// failedSendWhy is a failed send's error code in a few words, with the code itself.
+func failedSendWhy(code string) string {
+	words := map[string]string{
+		provider.CodeNotFound:      "当时找不到这个会话",
+		"NOT_PAIRED":               "账号没有连接",
+		provider.CodeAuthFailed:    "账号登录失效",
+		provider.CodeHumanCheck:    "网站要求人工验证",
+		provider.CodeRateLimited:   "发送太频繁或额度用完",
+		provider.CodeUpstreamError: "对方服务出错",
+		provider.CodeBrowserBusy:   "浏览器正忙",
+		"HISTORY_UNAVAILABLE":      "读不到会话历史",
+		CodeUnconfirmedSettled:     "发出后一直没能确认送达，会话里也没有它",
+	}[code]
+	switch {
+	case code == "":
+		return ""
+	case words == "":
+		return "错误码 " + code
+	default:
+		return words + "，错误码 " + code
+	}
 }
 
 func nonNil(b []protocol.Block) []protocol.Block {
@@ -484,6 +610,7 @@ func (s *Space) Send(ctx context.Context, p protocol.SendParams) (protocol.Messa
 	if err := s.store.MarkRead(ctx, sess.SessionKey, now); err != nil {
 		return protocol.Message{}, err
 	}
+	s.noteEnsembleRead(ctx, sess, now)
 	settled := s.dispatchWithModel(ctx, row, sess, effectiveModel)
 	s.notify([]string{sess.SessionKey})
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
@@ -500,8 +627,37 @@ func (s *Space) Send(ctx context.Context, p protocol.SendParams) (protocol.Messa
 }
 
 func wantsHistory(a provider.Adapter) bool {
-	h, ok := a.(provider.HistoryWanter)
+	h, ok := provider.As[provider.HistoryWanter](a, provider.CapHistory)
 	return ok && h.WantsHistory()
+}
+
+type historySend struct {
+	mu    sync.Mutex
+	users int // holders and waiters, guarded by Space.mu
+}
+
+// lockHistorySend keeps a stateless session's history read, send and store in one sequence.
+// Keep the same lock until all waiters are done, then release the map entry.
+func (s *Space) lockHistorySend(key string) func() {
+	s.mu.Lock()
+	active := s.historySends[key]
+	if active == nil {
+		active = &historySend{}
+		s.historySends[key] = active
+	}
+	active.users++
+	s.mu.Unlock()
+
+	active.mu.Lock()
+	return func() {
+		active.mu.Unlock()
+		s.mu.Lock()
+		active.users--
+		if active.users == 0 {
+			delete(s.historySends, key)
+		}
+		s.mu.Unlock()
+	}
 }
 
 // dispatch claims a pending row and hands it to the provider once.
@@ -510,6 +666,12 @@ func (s *Space) dispatch(ctx context.Context, row store.Outbox, sess store.Sessi
 }
 
 func (s *Space) dispatchWithModel(ctx context.Context, row store.Outbox, sess store.Session, model string) store.Outbox {
+	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
+	if wantsHistory(adapter) {
+		unlock := s.lockHistorySend(sess.SessionKey)
+		defer unlock()
+	}
+
 	// The send outlives a caller that hangs up: its outcome must still be recorded.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
@@ -570,7 +732,7 @@ func (s *Space) attempt(ctx context.Context, row store.Outbox, sess store.Sessio
 		code := provider.CodeOf(err)
 		if code == provider.CodeAuthFailed || code == provider.CodeHumanCheck {
 			st := protocol.AccountError
-			_ = s.store.UpdateAccount(ctx, sess.AccountID, store.AccountPatch{Status: &st, LastError: &code}, s.now())
+			_ = s.store.UpdateAccount(ctx, sess.AccountID, store.AccountPatch{Status: &st, PreservePaused: true, LastError: &code}, s.now())
 		}
 		return protocol.LocalFailed, code
 	}
@@ -611,7 +773,7 @@ func cmpOr(a, b string) string {
 // refresh swaps a refused credential once, shared by every caller that hit it: when another caller already stored
 // a fresh one that is answered; a refused refresh answers "".
 func (s *Space) refresh(ctx context.Context, accountID string, adapter provider.Adapter, used string) string {
-	r, ok := adapter.(provider.CredentialRefresher)
+	r, ok := provider.As[provider.CredentialRefresher](adapter, provider.CapCredentialRefresh)
 	if !ok {
 		return ""
 	}
@@ -682,7 +844,7 @@ func (s *Space) followUp(sess store.Session) {
 // goes idle after a change, after the watch limit, or when the club closes; the follow-ups stay as the fallback.
 func (s *Space) watchReply(sess store.Session) {
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
-	w, ok := adapter.(provider.Watcher)
+	w, ok := provider.As[provider.Watcher](adapter, provider.CapWatch)
 	if !ok || s.club.opts.WatchLimit < 0 {
 		return
 	}
@@ -728,7 +890,7 @@ func (s *Space) watchReply(sess store.Session) {
 // again.
 func (s *Space) confirmLater(row store.Outbox, sess store.Session) {
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
-	if _, ok := adapter.(provider.SendConfirmer); !ok {
+	if _, ok := provider.As[provider.SendConfirmer](adapter, provider.CapConfirmSend); !ok {
 		return
 	}
 	for _, d := range s.club.opts.FollowUps {
@@ -742,7 +904,7 @@ func (s *Space) confirm(ctx context.Context, clientID string, sess store.Session
 		return
 	}
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
-	c, isConfirmer := adapter.(provider.SendConfirmer)
+	c, isConfirmer := provider.As[provider.SendConfirmer](adapter, provider.CapConfirmSend)
 	cred, found, err := s.vault.Get(ctx, sess.AccountID)
 	if !isConfirmer || err != nil || !found {
 		return
@@ -762,6 +924,10 @@ func (s *Space) confirm(ctx context.Context, clientID string, sess store.Session
 	}
 	if changed, _ := s.store.ConfirmOutbox(ctx, clientID, status, code, s.now()); changed {
 		s.notify([]string{sess.SessionKey})
+		if status == protocol.LocalFailed {
+			row.Status, row.LastError = status, code
+			s.sendFailed(row)
+		}
 		if status == protocol.LocalSent {
 			s.sync(ctx, sess.AccountID, sess.SessionKey)
 		}
@@ -788,7 +954,9 @@ func (s *Space) recover(ctx context.Context) error {
 	}
 	for _, row := range pending {
 		if sess, ok, _ := s.store.Session(ctx, row.SessionKey); ok {
-			s.dispatch(ctx, row, sess)
+			if settled := s.dispatch(ctx, row, sess); settled.Status == protocol.LocalFailed {
+				s.sendFailed(settled)
+			}
 			keys = append(keys, row.SessionKey)
 		}
 	}
@@ -798,10 +966,20 @@ func (s *Space) recover(ctx context.Context) error {
 	return nil
 }
 
+// sendFailed tells Options.SendFailed of row, a send that failed with nobody waiting for its answer.
+func (s *Space) sendFailed(row store.Outbox) {
+	s.log().Warn("send failed after its answer", "space", s.name, "session", row.SessionKey, "code", row.LastError)
+	if f := s.club.sendFailed.Load(); f != nil {
+		(*f)(s.name, row)
+	}
+}
+
 // Recover reruns outbox recovery (what opening a space does after a restart).
 func (s *Space) Recover(ctx context.Context) error { return s.recover(ctx) }
 
-// DeleteMessage is agentsrc.delete_message: it cancels a send that has not gone out yet.
+// DeleteMessage is agentsrc.delete_message: it cancels a send that has not gone out yet, and removes one that failed
+// (what club.outbox.dismiss does), so the app's Delete on a failed message takes it out of the chat. A send already
+// cancelled, sent or still unconfirmed is refused.
 func (s *Space) DeleteMessage(ctx context.Context, p protocol.DeleteMessageParams) error {
 	if p.ClientID == "" {
 		return badInput("client_id is required")
@@ -813,6 +991,15 @@ func (s *Space) DeleteMessage(ctx context.Context, p protocol.DeleteMessageParam
 	ok, err := s.store.CancelOutbox(ctx, p.ClientID, sess.SessionKey, s.now())
 	if err != nil {
 		return err
+	}
+	if !ok {
+		if row, found, err := s.store.Outbox(ctx, p.ClientID); err != nil {
+			return err
+		} else if found && row.SessionKey == sess.SessionKey && row.Status == protocol.LocalFailed && row.LastError != CodeCancelled {
+			if ok, err = s.store.DismissOutbox(ctx, p.ClientID, sess.SessionKey); err != nil {
+				return err
+			}
+		}
 	}
 	if !ok {
 		return protocol.Conflict("no pending send with that client_id").Because(protocol.ReasonNotPending)
@@ -847,9 +1034,11 @@ func (s *Space) MarkRead(ctx context.Context, p protocol.MarkReadParams) error {
 	if err != nil {
 		return err
 	}
-	if err := s.store.MarkRead(ctx, sess.SessionKey, s.now()); err != nil {
+	now := s.now()
+	if err := s.store.MarkRead(ctx, sess.SessionKey, now); err != nil {
 		return err
 	}
+	s.noteEnsembleRead(ctx, sess, now)
 	s.notify([]string{sess.SessionKey})
 	return nil
 }
@@ -1106,9 +1295,12 @@ func (s *Space) AssistantControl(ctx context.Context, id string) (Control, error
 // RemoveAccount unpairs an account: its credential is deleted; with deleteData its sessions and messages too,
 // otherwise they are kept, unlisted.
 func (s *Space) RemoveAccount(ctx context.Context, p protocol.RemoveAccountParams) error {
-	if _, err := s.requireAccount(ctx, p.AccountID); err != nil {
+	acct, err := s.requireAccount(ctx, p.AccountID)
+	if err != nil {
 		return err
 	}
+	oldCred, _, _ := s.vault.Get(ctx, p.AccountID)
+	acctSessions, _ := s.store.AccountSessions(ctx, p.AccountID)
 	now := s.now()
 	_, _ = s.store.RevokeAccountFollowLeases(ctx, p.AccountID, "account_removed", now)
 	if err := s.vault.Delete(ctx, p.AccountID); err != nil {
@@ -1117,14 +1309,35 @@ func (s *Space) RemoveAccount(ctx context.Context, p protocol.RemoveAccountParam
 	if err := s.store.RemoveAccount(ctx, p.AccountID, p.DeleteData, now); err != nil {
 		return err
 	}
+	if oldCred != "" && s.club != nil && s.club.opts.Registry != nil {
+		if adapter, ok := s.club.opts.Registry.Get(acct.Provider); ok {
+			if fg, ok := provider.As[provider.CredentialForgetter](adapter, provider.CapCredentialForget); ok {
+				fg.ForgetCredential(oldCred)
+			}
+		}
+	}
 	_ = s.setAssistantBackend(ctx, p.AccountID, false)
 	_ = s.SetInboxAccount(ctx, p.AccountID, true) // forget the switch: an account id is never reused
 	_ = s.clearSSHTarget(ctx, p.AccountID)
 	s.clearAccountModels(ctx, p.AccountID)
+	var cancels []context.CancelFunc
 	s.mu.Lock()
 	delete(s.quota, p.AccountID)
 	delete(s.quotaCheckedAt, p.AccountID)
+	delete(s.burstWrites, p.AccountID)
+	for _, sess := range acctSessions {
+		delete(s.fetchedAt, sess.SessionKey)
+		delete(s.readAt, sess.SessionKey)
+		delete(s.live, sess.SessionKey)
+		if cancel, ok := s.watching[sess.SessionKey]; ok {
+			cancels = append(cancels, cancel)
+			delete(s.watching, sess.SessionKey)
+		}
+	}
 	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	s.RecordAudit(AuditEntry{
 		TimeMs:    now,
 		AccountID: p.AccountID,

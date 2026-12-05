@@ -1,5 +1,17 @@
 [
   {
+    "file": "chatgpt_chat",
+    "letters": "Cg",
+    "color": "#0D0D0D",
+    "mark": "chatgpt_chat"
+  },
+  {
+    "file": "chatgpt_work",
+    "letters": "Wk",
+    "color": "#0D0D0D",
+    "mark": "chatgpt_work"
+  },
+  {
     "file": "claude_duet",
     "letters": "Cl",
     "color": "#C2410C"
@@ -12,7 +24,8 @@
   {
     "file": "dots",
     "letters": "Ch",
-    "color": "#047857"
+    "color": "#0D0D0D",
+    "mark": "chatgpt"
   },
   {
     "file": "echo",

@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/ensemble/internal/provider/muse2api"
 	"github.com/nwverse/ensemble/internal/provider/web"
 	"github.com/nwverse/ensemble/internal/runtime"
+	"github.com/nwverse/ensemble/internal/store"
 )
 
 // ID is the extension's id; Contribution is its agent_sources contribution, the prefix of its session ids in
@@ -46,6 +47,7 @@ type Config struct {
 	// switched off (as the manifest's default says): nothing is reached until an account is paired on a computer.
 	BrowserProviders *bool `json:"browser_providers"`
 	AssistantRuntime *bool `json:"assistant_runtime"`
+	TaskPanel        *bool `json:"task_panel"`
 	// Muse2APIURL is the address of the owner's muse2api server; set, the muse2api provider is added. The manifest's
 	// "config:muse2api_url:http" lets the egress proxy through to that address only.
 	Muse2APIURL   string `json:"muse2api_url"`
@@ -58,10 +60,23 @@ type Config struct {
 	InboxViaSubscription bool   `json:"inbox_via_subscription"`
 	InboxPush            *bool  `json:"inbox_push"`
 	TriageRules          string `json:"triage_rules"`
+	// UnreadSync is how a session's Ensemble unread and its service's own unread follow each other (core.UnreadSync:
+	// two_way, platform_to_ensemble, ensemble_to_platform, independent); "" or an unknown value is the default.
+	UnreadSync string `json:"unread_sync"`
+}
+
+// unreadSync is the unread sync mode the settings ask for.
+func (c Config) unreadSync() core.UnreadSync {
+	m, _ := core.ParseUnreadSync(c.UnreadSync)
+	return m
 }
 
 func (c Config) browserProvidersEnabled() bool {
 	return c.BrowserProviders == nil || *c.BrowserProviders
+}
+
+func (c Config) taskPanelEnabled() bool {
+	return c.TaskPanel == nil || *c.TaskPanel
 }
 
 func (c Config) assistantRuntimeEnabled() bool {
@@ -101,7 +116,14 @@ func program(club *core.Club, version string, push pushFunc, onRound func()) ext
 	note := newNotifier(in, hubPtr.Load, push)
 	note.onRound = onRound
 	page := accountsPage(club, &hubPtr, driver, &runtimeOn, inboxCfg)
-	tool := toolsHandler(club, driver)
+	var hubCreds atomic.Pointer[hubAPI]
+	hubCreds.Store(&hubAPI{})
+	var hubScopes atomic.Pointer[[]string]
+	hubScopes.Store(&[]string{})
+	panel := newTaskPanel(club, driver, hubTodoAPI(func() hubAPI { return *hubCreds.Load() }, func() []string { return *hubScopes.Load() }), "")
+	var eventsOK atomic.Bool
+	waits := newWaitWatch(club, hubEvent(hubPtr.Load, eventsOK.Load), push)
+	tool := toolsHandler(club, driver, panel, waits)
 	return ext.Program{
 		ID:       ID,
 		Version:  version,
@@ -114,13 +136,34 @@ func program(club *core.Club, version string, push pushFunc, onRound func()) ext
 			}
 			runtimeOn.Store(cfg.assistantRuntimeEnabled())
 			cfgPtr.Store(&cfg)
+			club.SetUnreadSync(cfg.unreadSync())
 			if slices.Contains(init.Hub.Scopes, "notify") { // only when the owner granted it
 				hubAPIPtr.Store(&hubAPI{URL: init.Hub.URL, Token: init.Hub.Token})
 			}
+			hubCreds.Store(&hubAPI{URL: init.Hub.URL, Token: init.Hub.Token})
+			scopes := slices.Clone(init.Hub.Scopes)
+			hubScopes.Store(&scopes)
+			eventsOK.Store(eventsGranted(init.Granted, scopes))
+			var panelDone chan struct{}
+			if cfg.taskPanelEnabled() {
+				panel.setPath(panelStatePath(cmp.Or(init.Info().DataDir, ext.Env().Data)))
+				panelDone = make(chan struct{})
+				go panel.run(ctx, panelDone)
+			}
+			waits.setPath(waitStatePath(cmp.Or(init.Info().DataDir, ext.Env().Data)))
+			waitsDone := make(chan struct{})
+			go waits.run(ctx, waitsDone)
+			club.SetSendFailed(func(space string, row store.Outbox) { waits.sendFailed(ctx, space, row) })
 			if cfg.browserProvidersEnabled() {
-				for _, site := range []browser.Site{browser.SiteMuse, browser.SiteClaudeDuet, browser.SiteGeminiTasks, browser.SiteDots} {
+				for _, site := range []browser.Site{browser.SiteMuse, browser.SiteClaudeDuet, browser.SiteGeminiTasks} {
 					if _, ok := club.Registry().Get(site.Provider); !ok {
 						club.Registry().Register(browser.New(site, driver))
+					}
+				}
+				// One ChatGPT login's entries (Dots, Work, chat) share one tab (browser.NewChatGPTGroup).
+				if _, ok := club.Registry().Get(browser.SiteDots.Provider); !ok {
+					for _, a := range browser.NewChatGPTGroup(driver) {
+						club.Registry().Register(a)
 					}
 				}
 			}
@@ -171,7 +214,7 @@ func program(club *core.Club, version string, push pushFunc, onRound func()) ext
 			sub := club.Subscribe(core.DefaultSpace)
 			note.seed(ctx) // the log of alerts starts now: what waits already is remembered, not alerted
 			go note.run(ctx)
-			go forward(ctx, sub, hub, club, bridgeDone, note)
+			go forward(ctx, sub, hub, club, bridgeDone, note, panel, panelDone, waits, waitsDone)
 			// The connector as the manifest has it: the hub wants the program to say it has it.
 			var m struct {
 				Contributes struct {
@@ -218,7 +261,7 @@ func program(club *core.Club, version string, push pushFunc, onRound func()) ext
 
 // forward sends the space's changes to the hub until the program ends, then closes the club. A change also redraws
 // the extension's pages where they are on screen (the hub coalesces these).
-func forward(ctx context.Context, sub *core.Subscription, hub *ext.Hub, club *core.Club, bridgeDone <-chan struct{}, note *notifier) {
+func forward(ctx context.Context, sub *core.Subscription, hub *ext.Hub, club *core.Club, bridgeDone <-chan struct{}, note *notifier, panel *taskPanel, panelDone <-chan struct{}, waits *waitWatch, waitsDone <-chan struct{}) {
 	defer club.Close()
 	defer sub.Close()
 	for {
@@ -228,6 +271,10 @@ func forward(ctx context.Context, sub *core.Subscription, hub *ext.Hub, club *co
 				<-bridgeDone
 			}
 			<-note.done // the alerts stop before the club closes under them
+			if panelDone != nil {
+				<-panelDone // and the task panel's runs are no longer looked at
+			}
+			<-waitsDone // nor the sessions waiting for confirmation
 			return
 		case <-sub.Ready():
 			for _, e := range sub.Take() {
@@ -237,6 +284,8 @@ func forward(ctx context.Context, sub *core.Subscription, hub *ext.Hub, club *co
 				_ = hub.Invalidate(ui)
 			}
 			note.poke(ctx)
+			panel.poke()
+			waits.poke()
 		}
 	}
 }

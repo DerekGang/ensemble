@@ -8,6 +8,7 @@
 package browser
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -39,6 +40,9 @@ type RunRequest struct {
 	Slot      string `json:"slot"`
 	Script    string `json:"script"`
 	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	// ProfileID names an isolated browser profile on backends that have them (Orca's browser profiles); "" is the
+	// browser's default profile. Omitted on the wire when empty, so older hubs see the request they know.
+	ProfileID string `json:"profile_id,omitempty"`
 }
 
 // RunResult is the Driver's answer to a RunRequest.
@@ -64,6 +68,13 @@ type Credential struct {
 	Backend      string `json:"backend,omitempty"`
 	AccountEmail string `json:"account_email,omitempty"`
 	AuthUser     *int   `json:"auth_user,omitempty"`
+	// ProfileID binds the account to an isolated browser profile (an Orca browser profile id or label) so two
+	// accounts of one service keep separate cookies on one computer; "" is the browser's default profile.
+	ProfileID string `json:"profile_id,omitempty"`
+	// PinnedEmail is the Google account a legacy (unscoped) credential was paired as. It changes neither the slot
+	// nor the storage keys; the scripts look that account up by e-mail among the browser's signed-in accounts
+	// (/u/<n>) and refuse a page signed in as anyone else.
+	PinnedEmail string `json:"pinned_email,omitempty"`
 }
 
 // EncodeCredential formats a Credential for the vault.
@@ -71,6 +82,8 @@ func EncodeCredential(c Credential) string {
 	c.MachineID = strings.TrimSpace(c.MachineID)
 	c.Backend = strings.TrimSpace(c.Backend)
 	c.AccountEmail = normalizeEmail(c.AccountEmail)
+	c.ProfileID = strings.TrimSpace(c.ProfileID)
+	c.PinnedEmail = normalizeEmail(c.PinnedEmail)
 	b, _ := json.Marshal(c)
 	return string(b)
 }
@@ -94,6 +107,8 @@ func ParseCredential(raw string) (Credential, error) {
 		c.MachineID = strings.TrimSpace(c.MachineID)
 		c.Backend = strings.TrimSpace(c.Backend)
 		c.AccountEmail = normalizeEmail(c.AccountEmail)
+		c.ProfileID = strings.TrimSpace(c.ProfileID)
+		c.PinnedEmail = normalizeEmail(c.PinnedEmail)
 		if c.MachineID == "" {
 			return Credential{}, &provider.Error{Code: provider.CodeAuthFailed}
 		}
@@ -141,6 +156,26 @@ type siteSessionCreator interface {
 // siteQuotaReader is an optional capability of a siteImpl that reads real usage/quota windows inside the signed-in tab.
 type siteQuotaReader interface {
 	readQuota(ctx context.Context, a *Adapter, credential string) ([]provider.QuotaReading, error)
+}
+
+// sitePendingActionHandler is an optional capability of a siteImpl that inspects and resolves in-page confirmation
+// cards (e.g. Gemini Tasks "Run Command" Allow / Don't allow cards) with TOCTOU fingerprint verification.
+type sitePendingActionHandler interface {
+	readPendingAction(ctx context.Context, a *Adapter, credential string, session provider.SessionRef) (*provider.PendingAction, error)
+	resolvePendingAction(ctx context.Context, a *Adapter, credential string, session provider.SessionRef, decision, expectedFingerprint string) (provider.ResolveActionResult, error)
+}
+
+// siteUnreadClearer is an optional capability of a siteImpl whose lists report the service's own unread state
+// (RemoteSession.UnreadKnown) and that clears it the way the service's app does when the owner opens the session
+// (provider.UnreadClearer): one request from the signed-in page, never a message sent or a session changed.
+type siteUnreadClearer interface {
+	clearUnread(ctx context.Context, a *Adapter, credential string, session provider.SessionRef) error
+}
+
+// siteReadClearsUnread is a siteImpl whose message reads open the session in the service's app, which clears the
+// service's own unread mark (provider.ReadClearsUnread): Muse's.
+type siteReadClearsUnread interface {
+	readingClearsUnread() bool
 }
 
 // Built-in site presets.
@@ -199,7 +234,62 @@ var (
 		SignedOutHosts: []string{"auth/login"},
 		impl:           dotsSite{},
 	}
+	// SiteChatGPTWork is ChatGPT Work: the conversations of the composer's 工作 / Work mode on chatgpt.com
+	// (conversation_origin "tpp"), each a task, started in that mode on the model asked for (chatgpt.go). It is the
+	// same login and tab as SiteDots (NewChatGPTGroup).
+	SiteChatGPTWork = Site{
+		Provider:       "chatgpt_work",
+		Label:          "ChatGPT Work",
+		AppURL:         "https://chatgpt.com/",
+		Slot:           "pac-dots",
+		ComposerSel:    `div.ProseMirror[contenteditable="true"]`,
+		MessageLogSel:  `[data-message-author-role]`,
+		SignedOutHosts: []string{"auth/login"},
+		SendTimeout:    chatgptSendTimeout,
+		impl:           chatgptSite{work: true},
+	}
+	// SiteChatGPTChat is ChatGPT's plain chats (the composer's 聊天 / Chat mode, no conversation_origin), started on
+	// the chat model asked for, such as 6 Pro (chatgpt.go). The same login and tab as SiteDots (NewChatGPTGroup).
+	SiteChatGPTChat = Site{
+		Provider:       "chatgpt_chat",
+		Label:          "ChatGPT Chat",
+		AppURL:         "https://chatgpt.com/",
+		Slot:           "pac-dots",
+		ComposerSel:    `div.ProseMirror[contenteditable="true"]`,
+		MessageLogSel:  `[data-message-author-role]`,
+		SignedOutHosts: []string{"auth/login"},
+		SendTimeout:    chatgptSendTimeout,
+		impl:           chatgptSite{},
+	}
 )
+
+// ChatGPTSites are the entries of one ChatGPT login: Dots, Work and chat. NewChatGPTGroup builds them sharing one tab.
+var ChatGPTSites = []Site{SiteDots, SiteChatGPTWork, SiteChatGPTChat}
+
+// NewChatGPTGroup builds the Adapters of sites (ChatGPTSites) so they share one tab per computer: one slot, one tab
+// lease (a send of one waits for a send of another, a read never recycles the tab under another's send) and one
+// recovery generation. Only the first reports the tab as resident (IdleTabs), so the tab is counted once against a
+// computer's tab budget. Every read stays on whatever chatgpt.com page the tab shows, so the entries never reload
+// each other's page (#46).
+func NewChatGPTGroup(driver Driver, sites ...Site) []*Adapter {
+	if len(sites) == 0 {
+		sites = ChatGPTSites
+	}
+	var out []*Adapter
+	for i, s := range sites {
+		a := New(s, driver)
+		a.grouped = len(sites) > 1
+		if i > 0 {
+			a.tabs = out[0].tabs
+			a.slots = out[0].slots
+			a.pictures = out[0].pictures
+			a.lists = out[0].lists
+			a.tabsShared = true
+		}
+		out = append(out, a)
+	}
+	return out
+}
 
 // Adapter implements provider.Adapter for a Site using any browser.Driver.
 type Adapter struct {
@@ -214,41 +304,61 @@ type Adapter struct {
 	// drift discovered once does not need probing again on the next call.
 	authUserMu sync.Mutex
 	authUsers  map[string]int
-	// slotGenMu guards slotGens: per-(machine, backend, baseSlot) recovery generation counter. When ego-browser exits
-	// without producing a result on a wedged/stale persisted task space ("ego-browser 没有给出结果"), rotating to
-	// "<baseSlot>-r<gen>" abandons the broken task space while keeping origin-wide localStorage and profile cookies.
-	slotGenMu sync.Mutex
-	slotGens  map[string]int
+	// slots are the per-(machine, backend, baseSlot) recovery generations (slotTable), shared by the Adapters of one
+	// tab (NewChatGPTGroup).
+	slots *slotTable
+	// lists keeps ChatGPT's entries' last conversation lists and their backoff (chatgpt.go).
+	lists *chatgptListGate
+	// tabsShared says another Adapter of the group owns the tab and reports it (IdleTabs); grouped says the tab is a
+	// group's (NewChatGPTGroup), so unpairing one entry does not forget the tab the others still use.
+	tabsShared, grouped bool
+}
+
+// slotTable is a per-(machine, backend, baseSlot) recovery generation counter. When ego-browser exits without
+// producing a result on a wedged/stale persisted task space ("ego-browser 没有给出结果"), rotating to
+// "<baseSlot>-r<gen>" abandons the broken task space while keeping origin-wide localStorage and profile cookies.
+type slotTable struct {
+	mu   sync.Mutex
+	gens map[string]int
 }
 
 // New creates a browser-backed provider.Adapter for site using driver.
 func New(site Site, driver Driver) *Adapter {
-	return &Adapter{site: site, driver: driver, timeout: 45 * time.Second, tabs: newTabs(DefaultTabRecycle),
-		pictures: newPictureCache(pictureCacheMax), authUsers: map[string]int{}, slotGens: map[string]int{}}
+	return &Adapter{site: site, driver: driver, timeout: 45 * time.Second, tabs: newTabs(tabRecycleFromEnv()),
+		pictures: newPictureCache(pictureCacheMax), authUsers: map[string]int{}, slots: &slotTable{gens: map[string]int{}}, lists: newChatGPTListGate()}
 }
 
 // slotFor is the ego-lite task space slot for cred. Legacy single-account credentials stay on a.site.Slot; a
 // multi-account Gemini binding gets its own stable slot (pac-gemini-<8hex>, <= 32 chars matching Persona's slot
 // rules) so each Google account keeps its own tab and never navigates another account's tab away.
+//
+// A credential bound to an isolated browser profile (ProfileID) gets its own slot as well, "<slot>-p<8hex>", so the
+// same service signed in under two profiles keeps two tabs ("<slot>-p<8hex>" hashing the account part and the
+// profile together, so it stays <= 32 chars with a -r<n> recovery suffix).
 func (a *Adapter) slotFor(cred Credential) string {
+	slot := a.site.Slot
 	if a.site.Provider == SiteGeminiTasks.Provider {
 		if email := normalizeEmail(cred.AccountEmail); email != "" {
 			sum := sha256.Sum256([]byte(email))
-			return a.site.Slot + "-" + hex.EncodeToString(sum[:4])
-		}
-		if cred.AuthUser != nil && *cred.AuthUser > 0 {
-			return fmt.Sprintf("%s-u%d", a.site.Slot, *cred.AuthUser)
+			slot = a.site.Slot + "-" + hex.EncodeToString(sum[:4])
+		} else if cred.AuthUser != nil && *cred.AuthUser > 0 {
+			slot = fmt.Sprintf("%s-u%d", a.site.Slot, *cred.AuthUser)
 		}
 	}
-	return a.site.Slot
+	if p := strings.TrimSpace(cred.ProfileID); p != "" {
+		// One hash over the account part and the profile keeps every combination distinct and short.
+		sum := sha256.Sum256([]byte(slot + "\x00" + p))
+		slot = a.site.Slot + "-p" + hex.EncodeToString(sum[:4])
+	}
+	return slot
 }
 
 func (a *Adapter) authUserKey(cred Credential) string {
-	email := normalizeEmail(cred.AccountEmail)
+	email := normalizeEmail(cmp.Or(cred.AccountEmail, cred.PinnedEmail))
 	if email == "" {
 		return ""
 	}
-	return cred.MachineID + "\x00" + cred.Backend + "\x00" + email
+	return cred.MachineID + "\x00" + cred.Backend + "\x00" + cred.ProfileID + "\x00" + email
 }
 
 func (a *Adapter) cachedAuthUser(cred Credential) (int, bool) {
@@ -279,13 +389,98 @@ func (a *Adapter) noteAuthUser(cred Credential, idx *int) {
 }
 
 // SetTabRecycle changes when the space's tab is closed and reopened (DefaultTabRecycle unless set).
-func (a *Adapter) SetTabRecycle(p TabRecycle) { a.tabs.policy = p }
+func (a *Adapter) SetTabRecycle(p TabRecycle) { a.tabs.setPolicy(p) }
+
+// clock is the Adapter's clock (time.Now unless SetClock).
+func (a *Adapter) clock() time.Time {
+	a.tabs.mu.Lock()
+	now := a.tabs.now
+	a.tabs.mu.Unlock()
+	return now()
+}
+
+// SetClock overrides the Adapter's tab lifecycle clock (used in deterministic tests).
+func (a *Adapter) SetClock(now func() time.Time) {
+	if now != nil {
+		a.tabs.mu.Lock()
+		a.tabs.now = now
+		a.tabs.mu.Unlock()
+	}
+}
 
 var (
-	_ provider.Adapter        = (*Adapter)(nil)
-	_ provider.SessionCreator = (*Adapter)(nil)
-	_ provider.StartSupporter = (*Adapter)(nil)
+	_ provider.Adapter              = (*Adapter)(nil)
+	_ provider.SessionCreator       = (*Adapter)(nil)
+	_ provider.StartSupporter       = (*Adapter)(nil)
+	_ provider.PendingActionHandler = (*Adapter)(nil)
+	_ provider.StoredTextsWanter    = (*Adapter)(nil)
+	_ provider.Provider             = (*Adapter)(nil)
+	_ provider.CapabilityDeclarer   = (*Adapter)(nil)
+	_ provider.Describer            = (*Adapter)(nil)
 )
+
+// Capabilities declares what a browser-backed provider offers: exactly the capability interfaces Adapter has (its
+// tests check the two agree), written out so that a capability is offered because it was decided. It is one list for
+// every site, since they share the type; what a site cannot do it turns off with its Supports* answers (SupportsStart,
+// SupportsModels, SupportsBoxState, SupportsComputer, MountsRepos, …), which the core keeps asking.
+func (a *Adapter) Capabilities() []provider.Capability {
+	return []provider.Capability{
+		provider.CapQuota,
+		provider.CapBoxState,
+		provider.CapComputer,
+		provider.CapStart,
+		provider.CapStartOptions,
+		provider.CapModels,
+		provider.CapPendingActions,
+		provider.CapStoredTexts,
+		provider.CapCredentialPin,
+		provider.CapCredentialForget,
+		provider.CapMachine,
+		provider.CapBrowserOpen,
+		provider.CapBrowserMachines,
+		provider.CapIdleTabs,
+		provider.CapRepos,
+		provider.CapMCPRead,
+		provider.CapMCPSettings,
+		provider.CapUnread,
+		provider.CapSiblings,
+	}
+}
+
+// Describe is how a browser-backed provider introduces itself, by its site's label; provider.Describe fills in its
+// name, connection and capabilities.
+func (a *Adapter) Describe() provider.Descriptor {
+	return provider.Descriptor{Label: a.site.Label, Origin: provider.OriginBuiltin}
+}
+
+// WantsStoredTexts reports whether the site reads long messages in parts and so wants to know what is stored of them
+// (provider.ListOptions.Known and Partial): Gemini Tasks only.
+func (a *Adapter) WantsStoredTexts() bool { return a.site.Provider == SiteGeminiTasks.Provider }
+
+// SupportsPendingActions reports whether this site supports reading and resolving in-page confirmation cards.
+func (a *Adapter) SupportsPendingActions() bool {
+	_, ok := a.site.impl.(sitePendingActionHandler)
+	return ok
+}
+
+// ReadPendingAction reads the currently active in-page confirmation card for session, or nil when none is present.
+func (a *Adapter) ReadPendingAction(ctx context.Context, credential string, session provider.SessionRef) (*provider.PendingAction, error) {
+	h, ok := a.site.impl.(sitePendingActionHandler)
+	if !ok {
+		return nil, &provider.Error{Code: provider.CodeUnavailable}
+	}
+	return h.readPendingAction(ctx, a, credential, session)
+}
+
+// ResolvePendingAction clicks Allow or Don't allow on session's active confirmation card after verifying its live
+// fingerprint matches expectedFingerprint.
+func (a *Adapter) ResolvePendingAction(ctx context.Context, credential string, session provider.SessionRef, decision, expectedFingerprint string) (provider.ResolveActionResult, error) {
+	h, ok := a.site.impl.(sitePendingActionHandler)
+	if !ok {
+		return provider.ResolveActionResult{}, &provider.Error{Code: provider.CodeUnavailable}
+	}
+	return h.resolvePendingAction(ctx, a, credential, session, decision, expectedFingerprint)
+}
 
 // SupportsStart reports whether this site can open a new session with its first message (Gemini Tasks can, in its
 // task mode).
@@ -347,6 +542,7 @@ func (a *Adapter) exec(ctx context.Context, rawCred, script string, out any, rea
 		return err
 	}
 	baseSlot, leaseKey := a.slotLeaseKey(cred)
+	a.tabs.bind(leaseKey, cred, baseSlot)
 	slot := a.activeSlot(cred, baseSlot)
 	lease, err := a.tabs.begin(ctx, leaseKey, read)
 	if err != nil {
@@ -361,9 +557,12 @@ func (a *Adapter) exec(ctx context.Context, rawCred, script string, out any, rea
 	var answer struct {
 		Error       string `json:"error"`
 		TabRecycled bool   `json:"tabRecycled"`
+		Busy        bool   `json:"busy"`
 	}
 	failed := true
-	defer func() { a.tabs.end(lease, failed || answer.Error != "", answer.TabRecycled) }()
+	defer func() {
+		a.tabs.endWithState(lease, failed || answer.Error != "", answer.TabRecycled, answer.Busy, false)
+	}()
 	timeout := a.timeout
 	if !read && a.site.SendTimeout > timeout {
 		timeout = a.site.SendTimeout
@@ -372,6 +571,7 @@ func (a *Adapter) exec(ctx context.Context, rawCred, script string, out any, rea
 		return a.driver.Run(ctx, RunRequest{
 			MachineID: cred.MachineID,
 			Backend:   cred.Backend,
+			ProfileID: cred.ProfileID,
 			Slot:      s,
 			Script:    script,
 			TimeoutMS: int(timeout / time.Millisecond),
@@ -652,9 +852,11 @@ return { sent: true };
 }
 
 var (
-	_ provider.MachineBound  = (*Adapter)(nil)
-	_ provider.BrowserOpener = (*Adapter)(nil)
-	_ provider.QuotaReader   = (*Adapter)(nil)
+	_ provider.MachineBound        = (*Adapter)(nil)
+	_ provider.BrowserOpener       = (*Adapter)(nil)
+	_ provider.QuotaReader         = (*Adapter)(nil)
+	_ provider.IdleTabCloser       = (*Adapter)(nil)
+	_ provider.CredentialForgetter = (*Adapter)(nil)
 )
 
 func (a *Adapter) slotLeaseKey(cred Credential) (slot, leaseKey string) {
@@ -675,9 +877,9 @@ func slotWithGen(baseSlot string, gen int) string {
 
 func (a *Adapter) activeSlot(cred Credential, baseSlot string) string {
 	key := cred.MachineID + "\x00" + cred.Backend + "\x00" + baseSlot
-	a.slotGenMu.Lock()
-	gen := a.slotGens[key]
-	a.slotGenMu.Unlock()
+	a.slots.mu.Lock()
+	gen := a.slots.gens[key]
+	a.slots.mu.Unlock()
 	return slotWithGen(baseSlot, gen)
 }
 
@@ -685,17 +887,17 @@ func (a *Adapter) activeSlot(cred Credential, baseSlot string) string {
 // returning the new clean slot name (capped to -r1..-r99 so length stays well within Persona's 32-char slot limit).
 func (a *Adapter) rotateSlot(cred Credential, baseSlot, failedSlot string) string {
 	key := cred.MachineID + "\x00" + cred.Backend + "\x00" + baseSlot
-	a.slotGenMu.Lock()
-	defer a.slotGenMu.Unlock()
-	if a.slotGens == nil {
-		a.slotGens = map[string]int{}
+	a.slots.mu.Lock()
+	defer a.slots.mu.Unlock()
+	if a.slots.gens == nil {
+		a.slots.gens = map[string]int{}
 	}
-	cur := a.slotGens[key]
+	cur := a.slots.gens[key]
 	if slotWithGen(baseSlot, cur) != failedSlot {
 		return slotWithGen(baseSlot, cur)
 	}
 	next := (cur % 99) + 1
-	a.slotGens[key] = next
+	a.slots.gens[key] = next
 	return slotWithGen(baseSlot, next)
 }
 
@@ -706,6 +908,123 @@ func (a *Adapter) ReadQuota(ctx context.Context, credential string) ([]provider.
 		return qr.readQuota(ctx, a, credential)
 	}
 	return nil, nil
+}
+
+// ClearUnread clears the service's own unread mark of a session the way its app does (provider.UnreadClearer); a
+// site that keeps none does nothing.
+func (a *Adapter) ClearUnread(ctx context.Context, credential string, session provider.SessionRef) error {
+	if c, ok := a.site.impl.(siteUnreadClearer); ok {
+		return c.clearUnread(ctx, a, credential, session)
+	}
+	return nil
+}
+
+// ReportsUnread says the site's lists report the service's own unread state (provider.UnreadSupporter).
+func (a *Adapter) ReportsUnread() bool {
+	_, ok := a.site.impl.(siteUnreadClearer)
+	return ok
+}
+
+// SupportsUnreadClear says ClearUnread does something on this site (provider.UnreadSupporter).
+func (a *Adapter) SupportsUnreadClear() bool {
+	_, ok := a.site.impl.(siteUnreadClearer)
+	return ok
+}
+
+// ReadingClearsUnread says reading a session's messages opens it in the service's app (provider.ReadClearsUnread).
+func (a *Adapter) ReadingClearsUnread() bool {
+	r, ok := a.site.impl.(siteReadClearsUnread)
+	return ok && r.readingClearsUnread()
+}
+
+// IdleTabs lists currently open, healthy, idle tab slots managed by this Adapter (provider.IdleTabCloser).
+func (a *Adapter) IdleTabs(now time.Time) []provider.ResidentTab {
+	if a.driver == nil || a.tabsShared {
+		return nil
+	}
+	snaps := a.tabs.idleSnapshots(now)
+	out := make([]provider.ResidentTab, 0, len(snaps))
+	for _, s := range snaps {
+		out = append(out, provider.ResidentTab{
+			Closer:     a,
+			MachineID:  s.cred.MachineID,
+			Backend:    s.cred.Backend,
+			Key:        s.key,
+			LastUsed:   s.lastUsed,
+			IdleExpiry: s.idleExpiry,
+			MaxKeep:    s.maxKeep,
+		})
+	}
+	return out
+}
+
+// CloseIdleTab closes key's browser task space if it is still idle and healthy, freeing its renderer process while
+// keeping cookies and localStorage intact in the browser profile (provider.IdleTabCloser).
+func (a *Adapter) CloseIdleTab(ctx context.Context, key string) bool {
+	if a.driver == nil {
+		return false
+	}
+	cred, baseSlot, ok := a.tabs.beginIdleClose(key)
+	if !ok {
+		return false
+	}
+	slot := a.activeSlot(cred, baseSlot)
+	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	res, err := a.driver.Run(closeCtx, RunRequest{
+		MachineID: cred.MachineID,
+		Backend:   cred.Backend,
+		ProfileID: cred.ProfileID,
+		Slot:      slot,
+		Script:    closeIdleTabScript,
+		TimeoutMS: 10_000,
+	})
+	cancel()
+	closed := err == nil && strings.TrimSpace(res.Error) == ""
+	a.tabs.endIdleClose(key, closed)
+	return closed
+}
+
+// ForgetCredential drops per-account cached slot generations, auth-user index mappings, and idle tab metadata when an
+// account is unpaired (provider.CredentialForgetter).
+func (a *Adapter) ForgetCredential(credential string) {
+	cred, err := ParseCredential(credential)
+	if err != nil {
+		return
+	}
+	baseSlot, leaseKey := a.slotLeaseKey(cred)
+	if !a.grouped {
+		a.tabs.forget(leaseKey)
+	}
+	if ak := a.authUserKey(cred); ak != "" {
+		a.authUserMu.Lock()
+		delete(a.authUsers, ak)
+		a.authUserMu.Unlock()
+	}
+	if baseSlot != a.site.Slot && !a.grouped {
+		gk := cred.MachineID + "\x00" + cred.Backend + "\x00" + baseSlot
+		a.slots.mu.Lock()
+		delete(a.slots.gens, gk)
+		a.slots.mu.Unlock()
+	}
+}
+
+var _ provider.BrowserMachineLister = (*Adapter)(nil)
+
+// BrowserMachines lists the computers the Adapter's driver reaches (provider.BrowserMachineLister).
+func (a *Adapter) BrowserMachines(ctx context.Context) ([]protocol.BrowserMachine, error) {
+	if a.driver == nil {
+		return nil, nil
+	}
+	ms, err := a.driver.Machines(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]protocol.BrowserMachine, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, protocol.BrowserMachine{MachineID: m.MachineID, Name: m.Name, Backend: m.Backend,
+			Online: m.Online, Ready: m.Ready})
+	}
+	return out, nil
 }
 
 // Machine is the computer and backend a credential names (provider.MachineBound).
@@ -722,21 +1041,6 @@ func (a *Adapter) Machine(credential string) (string, string) {
 // a non-read tab lease on the account's slot so it never clobbers an active send or gets closed by a concurrent
 // tab recycle.
 func (a *Adapter) OpenForUser(ctx context.Context, credential string) error {
-	if a.driver == nil {
-		return &provider.Error{Code: provider.CodeUpstreamError}
-	}
-	cred, err := ParseCredential(credential)
-	if err != nil {
-		return err
-	}
-	baseSlot, leaseKey := a.slotLeaseKey(cred)
-	slot := a.activeSlot(cred, baseSlot)
-	lease, err := a.tabs.begin(ctx, leaseKey, false)
-	if err != nil {
-		return &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
-	}
-	failed := true
-	defer func() { a.tabs.end(lease, failed, false) }()
 	targetURL := a.site.AppURL
 	if a.site.Provider == SiteGeminiTasks.Provider {
 		target := a.geminiTarget(credential)
@@ -744,19 +1048,49 @@ func (a *Adapter) OpenForUser(ctx context.Context, credential string) error {
 			targetURL = geminiAppURL(target.effectivePrefix(nil), "")
 		}
 	}
+	return a.openURLForUser(ctx, credential, targetURL)
+}
+
+// openURLForUser opens targetURL (a page of this site) in the account's tab and brings it to the front, as
+// OpenForUser does: nothing on the page is clicked or typed.
+func (a *Adapter) openURLForUser(ctx context.Context, credential, targetURL string) error {
 	uJSON, _ := json.Marshal(targetURL)
-	script := fmt.Sprintf(`
+	_, err := a.openScriptForUser(ctx, credential, fmt.Sprintf(`
 await page.goto(%s);
 await page.waitForLoadState("domcontentloaded").catch(() => {});
 if (typeof page.bringToFront === "function") {
   await page.bringToFront().catch(() => {});
 }
 return { opened: true };
-`, uJSON)
+`, uJSON))
+	return err
+}
+
+// openScriptForUser runs script (one that only navigates the account's tab and brings it to the front) under a
+// non-read lease, so it waits for a send on that tab and is never recycled, and answers what the script returned
+// ("" when it returned nothing readable).
+func (a *Adapter) openScriptForUser(ctx context.Context, credential, script string) (string, error) {
+	if a.driver == nil {
+		return "", &provider.Error{Code: provider.CodeUpstreamError}
+	}
+	cred, err := ParseCredential(credential)
+	if err != nil {
+		return "", err
+	}
+	baseSlot, leaseKey := a.slotLeaseKey(cred)
+	a.tabs.bind(leaseKey, cred, baseSlot)
+	slot := a.activeSlot(cred, baseSlot)
+	lease, err := a.tabs.begin(ctx, leaseKey, false)
+	if err != nil {
+		return "", &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
+	}
+	failed := true
+	defer func() { a.tabs.endWithState(lease, failed, false, false, true) }()
 	runOpen := func(s string) (RunResult, error) {
 		return a.driver.Run(ctx, RunRequest{
 			MachineID: cred.MachineID,
 			Backend:   cred.Backend,
+			ProfileID: cred.ProfileID,
 			Slot:      s,
 			Script:    script,
 			TimeoutMS: int((15 * time.Second) / time.Millisecond),
@@ -770,16 +1104,16 @@ return { opened: true };
 		}
 	}
 	if err != nil {
-		return classifyDriverError(ctx, err)
+		return "", classifyDriverError(ctx, err)
 	}
 	if strings.TrimSpace(res.Error) != "" {
 		if isBrowserTimeoutOrBusy(res.Error) {
-			return &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
+			return "", &provider.Error{Code: provider.CodeBrowserBusy, Retryable: true}
 		}
-		return &provider.Error{Code: provider.CodeUpstreamError, Retryable: true}
+		return "", &provider.Error{Code: provider.CodeUpstreamError, Retryable: true}
 	}
 	failed = false
-	return nil
+	return scriptValue(res.Output), nil
 }
 
 // classifyDriverError separates browser script/channel timeouts and busy waits (CodeBrowserBusy) and ego-browser

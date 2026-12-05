@@ -93,23 +93,37 @@
 
 ### 1. `confirm_always`：硬性确认底线
 
-`persona-extension.json` 中 `club` 连接器恢复为覆盖所有写操作：
+`persona-extension.json` 中 `club` 连接器的 `confirm_always` 显式覆盖所有需要手机确认或 guarded auto-confirm 的写操作：
 
 ```json
 "confirm_always": [
-  "club_agent_*"
+  "club_agent_send",
+  "club_agent_start",
+  "club_agent_interrupt",
+  "club_agent_repo_authorize",
+  "club_agent_repo_bind",
+  "club_agent_action_resolve",
+  "club_drive_bind",
+  "club_drive_sync_in",
+  "club_drive_pull_out",
+  "club_agent_mcp_connect"
 ]
 ```
 
 Persona Hub 的 `connector_gate` 先按规则决定 `allow` / `confirm` / `deny`；若命中的是 `allow`，但 action 在 `confirm_always` 里，Hub 会把它重新夹回 `confirm`。因此：
 
-- `{"connector":"*","action":"*","decision":"allow"}` 或任何匹配 `club` 的宽泛 allow 规则，**不能**让 `club_agent_send`、`club_agent_start`、`club_agent_interrupt` 或仓库写操作绕过手机确认。
-- `confirm` 级别的账号始终停在手机确认；这正是扩展-side 的硬底线，而不是 `actions.do` 里的审计标签。
+- `{"connector":"*","action":"*","decision":"allow"}` 或任何匹配 `club` 的宽泛 allow 规则，**不能**让 `club_agent_send`、`club_agent_start`、`club_agent_interrupt`、仓库、页内卡片审批、Drive 或 MCP 写操作绕过手机确认。
+- `confirm` 级别的账号始终停在手机确认；这正是扩展侧的硬底线，而不是 `actions.do` 里的审计标签。
 - `deny` 仍然优先；显式 `confirm` 规则也仍然优先于 guarded auto-confirm。
+- **永远强制手机确认（绝不签发 auto-confirm、绝不消耗 `FollowLease`、后台无人值守一律拒绝）的写操作**：
+  - **GitHub 仓库授权（`club_agent_repo_authorize`）、频道仓库挂载（`club_agent_repo_bind`）与通用页内权限/命令卡片审批（`club_agent_action_resolve`）**：在扩展内部 `repos_tools.go` / `action_tools.go` 中也显式锁定为 `Confirm`（绝不标记 `Bypass=true`）。
+  - **Drive 文件桥写操作（`club_drive_bind` / `club_drive_sync_in` / `club_drive_pull_out`）**：确认卡展示 dry-run 的文件数、总大小与按原因分类的排除统计；后台无人值守轨道一律拒绝（`drive_confirm_always_unattended`），审计记录 `drive_confirm_always` 且绝不 `Bypass`。详见 [drive-bridge.md](drive-bridge.md)。
+  - **远端 MCP 连接器引导（`club_agent_mcp_connect`）**：只读检测连接状态、在账号所在电脑的浏览器里打开该 Agent 的连接器设置页，并返回 `state=needs_oauth` 与步骤；绝不点击、填写或索要令牌/密码/Client Secret，不绕过 GitHub 的登录、2FA 或人机验证；暂停的账号不会被操作；后台无人值守轨道一律拒绝（`mcp_confirm_always_unattended`），审计记录 `mcp_confirm_always` 且绝不 `Bypass`。`club_agent_start` / `club_agent_send` 的 `mcp_repos` / `mcp_server` 只在消息末尾附上仓库与唤醒说明，仍走常规写操作门禁。详见 [remote-mcp.md](remote-mcp.md)。
+- **严格白名单免打扰放行（`club_agent_action_approve_safe`）**：不放入 `confirm_always`，仅在 Go 侧确定性只读安全白名单（`core.EvaluateSafePendingAction`）判定通过（单条只读无副作用命令，禁止任何 shell 注入、管道、重定向、提权、网络外发、删除或敏感凭据路径读取）且页面实时 `card_fingerprint` 校验完全一致时才允许放行；任何不符合白名单的命令都会被直接拒绝（`UNSAFE_ACTION`）并引导走 `club_agent_action_resolve` 手机确认卡。
 
 ### 2. Guarded conditional auto-confirm（`connector_auto_confirm`）
 
-只有当 Hub 侧显式配置了匹配的 `connector_auto_confirm` 策略时，`auto` 或持有精确会话租约的 `follow` 才能免卡片。策略默认关闭；没有它时，有真实在线设备来源（非空 `origin_device_id`）的调用仍会手机确认；无人值守或没有该在线来源信号的写操作会被拒绝，而不是靠卡片完成。
+只有当 Hub 侧显式配置了匹配的 `connector_auto_confirm` 策略时，`auto` 或持有精确会话租约的 `follow` 才能对 `club_agent_send`、`club_agent_start`、`club_agent_interrupt` 免卡片。策略默认关闭；没有它时，有真实在线设备来源（非空 `origin_device_id`）的调用仍会手机确认；无人值守或没有该在线来源信号的写操作会被拒绝，而不是靠卡片完成。
 
 `manager.json` 示例（按实际安装来源和版本调整）：
 
@@ -125,7 +139,7 @@ Persona Hub 的 `connector_gate` 先按规则决定 `allow` / `confirm` / `deny`
         "club_agent_start",
         "club_agent_interrupt"
       ],
-      "min_version": "0.7.15",
+      "min_version": "0.7.39",
       "max_ttl_seconds": 120
     }
   ]
@@ -135,8 +149,8 @@ Persona Hub 的 `connector_gate` 先按规则决定 `allow` / `confirm` / `deny`
 协议要点：
 
 1. Hub 只在自身策略、调用者身份、`ConfirmEach`/deny/confirm 规则、重复字段等条件都通过时，在 `actions.describe` 发送 `approval_protocol: "guarded-auto-confirm-v1"`。
-2. Ensemble 仅在以下情况返回 `auto_confirm: {token, expires_at}`：账号为 `auto`，或 `follow` 且该 `session_key` 有生效中的精确租约；额度、`LocalUnconfirmed`、突发限流等护栏已通过；写操作是 `club_agent_send` / `club_agent_start` / `club_agent_interrupt`。`confirm`、仓库工具、`OpManage` 永不签发。
+2. Ensemble 仅在以下情况返回 `auto_confirm: {token, expires_at}`：账号为 `auto`，或 `follow` 且该 `session_key` 有生效中的精确租约；额度、`LocalUnconfirmed`、突发限流等护栏已通过；写操作是 `club_agent_send` / `club_agent_start` / `club_agent_interrupt`。`confirm`、仓库工具、`club_agent_action_resolve`、Drive 工具、`club_agent_mcp_connect`、`OpManage` 永不签发。
 3. token 只存在进程内存中，短时有效（本版本 60 秒），并与 `(action, 原始 args 字节, account, session, lease, control level, operation)` 绑定；单次使用，用完即删，不记日志、不落盘。
 4. `actions.do` 带 `approval_mode: "auto_confirm"` 与 `approval_token` 时，扩展重新校验绑定和当前权限；任何过期、重放、参数变化、会话不匹配、租约失效或等级降级都会直接报错，不会降级成卡片，也不会执行写入。
 5. `follow` 只在 auto-confirm 被接受时消耗一轮租约；普通手机确认的写入不消耗租约。后台 follow 也必须有有效 auto-confirm 凭证，否则拒绝。
-6. 仓库授权/绑定（`club_agent_repo_authorize`、`club_agent_repo_bind`）继续每次强制手机确认，不参与 auto-confirm；`OpManage` 永远仅限主人。
+6. 仓库授权/绑定（`club_agent_repo_authorize`、`club_agent_repo_bind`）、页内卡片审批（`club_agent_action_resolve`）、Drive 写操作（`club_drive_*`）与远端 MCP 引导（`club_agent_mcp_connect`）继续每次强制手机确认，不参与 auto-confirm；`OpManage` 永远仅限主人。

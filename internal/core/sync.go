@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/nwverse/ensemble/internal/protocol"
 	"github.com/nwverse/ensemble/internal/provider"
@@ -21,15 +22,24 @@ const (
 	authRetryMs     = 15 * 60_000
 )
 
-// poll syncs every account of the space at each interval until ctx ends.
+// poll syncs every account of the space at each interval until ctx ends, and periodically reclaims idle browser tabs
+// between polls so heavy SPA renderers do not remain resident in memory when quiet.
 func (s *Space) poll(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	reapEvery := min(every/2, 15*time.Second)
+	if reapEvery < 5*time.Second {
+		reapEvery = 5 * time.Second
+	}
+	reapTicker := time.NewTicker(reapEvery)
+	defer reapTicker.Stop()
 	s.SyncAll(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-reapTicker.C:
+			s.reapBrowserTabs(ctx, true)
 		case <-t.C:
 			s.SyncAll(ctx)
 		}
@@ -55,7 +65,100 @@ func (s *Space) SyncAll(ctx context.Context) {
 			continue
 		}
 		s.sync(ctx, a.AccountID, "")
+		s.reapBrowserTabs(ctx, false)
 	}
+	s.pruneSessionWatermarks(ctx)
+}
+
+// ReapIdleBrowserTabs closes browser tabs that have exceeded their idle TTL or per-machine resident tab budget,
+// returning the number of tabs closed.
+func (s *Space) ReapIdleBrowserTabs(ctx context.Context) int {
+	return s.reapBrowserTabs(ctx, false)
+}
+
+func (s *Space) reapBrowserTabs(ctx context.Context, idleOnly bool) int {
+	if s.club == nil || s.club.opts.Registry == nil || ctx.Err() != nil {
+		return 0
+	}
+	now := s.club.Now()
+	byMachine := map[string][]provider.ResidentTab{}
+	for _, ad := range s.club.opts.Registry.Adapters() {
+		closer, ok := provider.As[provider.IdleTabCloser](ad, provider.CapIdleTabs)
+		if !ok {
+			continue
+		}
+		for _, rt := range closer.IdleTabs(now) {
+			mk := rt.MachineID + "\x00" + rt.Backend
+			byMachine[mk] = append(byMachine[mk], rt)
+		}
+	}
+	closed := 0
+	for _, tabs := range byMachine {
+		if ctx.Err() != nil {
+			break
+		}
+		slices.SortFunc(tabs, func(a, b provider.ResidentTab) int {
+			return a.LastUsed.Compare(b.LastUsed)
+		})
+		var toClose []provider.ResidentTab
+		var keep []provider.ResidentTab
+		maxKeep := 0
+		for _, rt := range tabs {
+			if rt.MaxKeep > 0 && (maxKeep == 0 || rt.MaxKeep < maxKeep) {
+				maxKeep = rt.MaxKeep
+			}
+			if !rt.IdleExpiry.IsZero() && !now.Before(rt.IdleExpiry) {
+				toClose = append(toClose, rt)
+			} else {
+				keep = append(keep, rt)
+			}
+		}
+		if !idleOnly && maxKeep > 0 && len(keep) > maxKeep {
+			excess := len(keep) - maxKeep
+			toClose = append(toClose, keep[:excess]...)
+		}
+		for _, rt := range toClose {
+			if ctx.Err() != nil {
+				break
+			}
+			_ = s.club.WithBrowserGate(ctx, rt.MachineID, rt.Backend, false, func() error {
+				if rt.Closer.CloseIdleTab(ctx, rt.Key) {
+					closed++
+				}
+				return nil
+			})
+		}
+	}
+	return closed
+}
+
+func (s *Space) pruneSessionWatermarks(ctx context.Context) {
+	s.mu.Lock()
+	need := len(s.fetchedAt) > 256 || len(s.readAt) > 256
+	s.mu.Unlock()
+	if !need {
+		return
+	}
+	all, err := s.store.Sessions(ctx, 0)
+	if err != nil {
+		return
+	}
+	valid := make(map[string]struct{}, len(all))
+	for _, sess := range all {
+		valid[sess.SessionKey] = struct{}{}
+	}
+	s.mu.Lock()
+	for k := range s.fetchedAt {
+		if _, ok := valid[k]; !ok {
+			delete(s.fetchedAt, k)
+		}
+	}
+	for k := range s.readAt {
+		if _, ok := valid[k]; !ok {
+			delete(s.readAt, k)
+		}
+	}
+	s.mu.Unlock()
 }
 
 // SyncAccount is club.accounts.sync: one high-priority sync round of the account now. A provider failure is recorded
@@ -141,6 +244,7 @@ func (s *Space) syncAccount(ctx context.Context, id, only string, forceQuota, hi
 			s.log().Warn("sync failed", "space", s.name, "account", id, "err", err)
 		} else {
 			s.settleName(ctx, id, high)
+			s.ensureSiblings(ctx, id)
 		}
 		return struct{}{}, nil
 	})
@@ -200,6 +304,18 @@ func (s *Space) runSync(ctx context.Context, id, only string, refreshed, forceQu
 	if err != nil || !ok || !found {
 		return err
 	}
+	// A credential that does not yet say which remote account it was paired as is bound to it (best effort and
+	// idempotent: a failed write keeps the old credential and is retried by the next sync). The pinned copy is only
+	// stored while the account may still be synced, and by a compare-and-put that holds only while the vault still
+	// has the credential it was made from, so a credential replaced meanwhile (a new sign-in, a re-pairing) is never
+	// overwritten with the old one and one deleted with its account is never recreated.
+	if p, ok := provider.As[provider.CredentialPinner](adapter, provider.CapCredentialPin); ok {
+		if fresh, changed := p.PinCredential(cred, acct.ExternalAccountID); changed && s.syncable(ctx, id) {
+			if stored, err := s.vault.CompareAndPut(ctx, id, cred, fresh); err == nil && stored {
+				cred = fresh
+			}
+		}
+	}
 	before, err := s.store.AccountSessions(ctx, id)
 	if err != nil {
 		return err
@@ -219,6 +335,12 @@ func (s *Space) runSync(ctx context.Context, id, only string, refreshed, forceQu
 						return verr
 					}); err != nil {
 						return err
+					}
+					// The credential now reaches another remote account than the one paired: refuse it. Only adapters
+					// that want history get here; Gemini does not, and its drift to another Google account is refused
+					// by its own scripts (the pinned or scoped e-mail checked on every read), as AUTH_FAILED.
+					if remoteAcct.ExternalAccountID != "" && acct.ExternalAccountID != "" && remoteAcct.ExternalAccountID != acct.ExternalAccountID {
+						return &provider.Error{Code: protocol.ReasonAccountMismatch}
 					}
 					if len(remoteAcct.Quota) > 0 {
 						s.noteQuota(id, remoteAcct.Quota)
@@ -248,8 +370,11 @@ func (s *Space) runSync(ctx context.Context, id, only string, refreshed, forceQu
 		activity := map[string]int64{}
 		approx := map[string]bool{}
 		var liveRemote map[string]bool
+		var listed []provider.RemoteSession
+		var listAt int64
 		if only == "" {
 			var remote []provider.RemoteSession
+			listAt = s.now()
 			if err := s.withBrowserOp(ctx, adapter, cred, id, high, func() error {
 				var lerr error
 				remote, lerr = adapter.ListSessions(ctx, cred)
@@ -257,6 +382,7 @@ func (s *Space) runSync(ctx context.Context, id, only string, refreshed, forceQu
 			}); err != nil {
 				return err
 			}
+			listed = remote
 			liveRemote = make(map[string]bool, len(remote))
 			for _, r := range remote {
 				liveRemote[r.ExternalID] = true
@@ -272,7 +398,7 @@ func (s *Space) runSync(ctx context.Context, id, only string, refreshed, forceQu
 			if freshRows, err := s.store.AccountSessions(ctx, id); err == nil {
 				latestBefore = freshRows
 			}
-			if listChanged, err = s.store.UpsertSessions(ctx, keptModels(keptAvatars(knownRanks(sessionRows(acct, remote), remote, before), remote, before), latestBefore), s.now()); err != nil {
+			if listChanged, err = s.store.UpsertSessions(ctx, keptPendingActions(keptModels(keptAvatars(knownRanks(sessionRows(acct, remote), remote, before), remote, before), latestBefore), latestBefore), s.now()); err != nil {
 				return storeError{err}
 			}
 			if sessions, err = s.store.AccountSessions(ctx, id); err != nil {
@@ -300,11 +426,12 @@ func (s *Space) runSync(ctx context.Context, id, only string, refreshed, forceQu
 		succeeded := 0
 		var firstSessionErr error
 		for _, x := range due {
+			known, partial := s.storedHints(ctx, adapter, x.SessionKey)
+			opts := provider.ListOptions{Limit: messagePage, Known: known, Partial: partial}
 			var page provider.RemotePage
 			err := s.withBrowserOp(ctx, adapter, cred, id, high, func() error {
 				var lerr error
-				page, lerr = adapter.ListMessages(ctx, cred, provider.SessionRef{ExternalID: x.ExternalID, Ref: x.Ref},
-					provider.ListOptions{Limit: messagePage})
+				page, lerr = adapter.ListMessages(ctx, cred, provider.SessionRef{ExternalID: x.ExternalID, Ref: x.Ref}, opts)
 				return lerr
 			})
 			if err != nil {
@@ -342,14 +469,22 @@ func (s *Space) runSync(ctx context.Context, id, only string, refreshed, forceQu
 				touched = append(touched, x.SessionKey)
 			}
 		}
-		if firstSessionErr != nil && succeeded == 0 && len(due) > 0 {
+		if firstSessionErr != nil && succeeded == 0 && len(due) > 0 && !isReadLimit(firstSessionErr) {
+			// Only reads the site throttled: not the account's error, the sessions are read at their next turn.
 			return firstSessionErr
 		}
 		if !s.syncable(ctx, id) {
 			return nil
 		}
+		if only == "" {
+			read, err := s.reconcileUnread(ctx, adapter, acct, listAt, listed)
+			if err != nil {
+				return storeError{err}
+			}
+			touched = append(touched, read...)
+		}
 		active, empty, now := protocol.AccountActive, "", s.now()
-		patch := store.AccountPatch{Status: &active, LastError: &empty}
+		patch := store.AccountPatch{Status: &active, PreservePaused: true, LastError: &empty}
 		if only == "" {
 			patch.LastSyncedAt = &now
 		}
@@ -403,9 +538,10 @@ func (s *Space) runSync(ctx context.Context, id, only string, refreshed, forceQu
 		// A human check, like a refused credential, waits for the user: the account is in error, so polling backs
 		// off to every 15 minutes instead of knocking on the blocked site each round; the next sync that gets
 		// through clears it.
-		if auth || code == provider.CodeHumanCheck {
+		if auth || code == provider.CodeHumanCheck || code == protocol.ReasonAccountMismatch {
 			st := protocol.AccountError
 			patch.Status = &st
+			patch.PreservePaused = true
 		}
 		if (patch.Status != nil || acct.Status == protocol.AccountError) && only == "" {
 			now := s.now()
@@ -439,8 +575,18 @@ func providerHTTPStatus(err error) int {
 	return 0
 }
 
+// isReadLimit says err is a read's own throttle (provider.Error.ReadLimit), not the account's.
+func isReadLimit(err error) bool {
+	var pe *provider.Error
+	return errors.As(err, &pe) && pe.ReadLimit
+}
+
 func isSessionIsolatedError(err error) bool {
 	var pe *provider.Error
+	if isReadLimit(err) {
+		// One conversation's read throttled (ChatGPT): that session waits its next turn, the others are read.
+		return true
+	}
 	if errors.As(err, &pe) && pe.Retryable {
 		return false
 	}
@@ -457,7 +603,8 @@ func sessionRows(acct store.Account, remote []provider.RemoteSession) []store.Se
 	for i, r := range remote {
 		rows[i] = store.Session{SessionKey: SessionKey(acct.Provider, acct.AccountID, r.ExternalID), AccountID: acct.AccountID,
 			Provider: acct.Provider, ExternalID: r.ExternalID, Title: r.Title, Kind: cmpOr(r.Kind, protocol.KindMain),
-			CanSend: r.CanSend, AvatarURL: r.AvatarURL, Ref: r.Ref, RankTimeMs: r.LastActivityMs}
+			CanSend: r.CanSend, AvatarURL: r.AvatarURL, Ref: r.Ref, RankTimeMs: r.LastActivityMs,
+			PlatformUnread: max(r.Unread, 0), PlatformUnreadKnown: r.UnreadKnown}
 		if r.ParentExternalID != "" {
 			rows[i].ParentSessionKey = SessionKey(acct.Provider, acct.AccountID, r.ParentExternalID)
 		}
@@ -526,6 +673,51 @@ func keptModels(rows []store.Session, before []store.Session) []store.Session {
 	return rows
 }
 
+// keptPendingActions preserves cached pending confirmation card summary/fingerprint across sidebar syncs ONLY while
+// the session remains in the waiting state; once the session transitions to running or idle, stale card metadata is
+// automatically cleared.
+func keptPendingActions(rows []store.Session, before []store.Session) []store.Session {
+	type cachedAction struct {
+		summary string
+		fp      string
+	}
+	had := make(map[string]cachedAction, len(before))
+	for _, x := range before {
+		sum := strings.TrimSpace(x.Ref["pending_action_summary"])
+		fp := strings.TrimSpace(x.Ref["pending_action_fingerprint"])
+		if sum != "" || fp != "" {
+			had[x.SessionKey] = cachedAction{summary: sum, fp: fp}
+		}
+	}
+	if len(had) == 0 {
+		return rows
+	}
+	for i := range rows {
+		if NormalizeSessionStatus(rows[i].Ref["status"]) != protocol.SessionStatusWaiting {
+			continue
+		}
+		if strings.TrimSpace(rows[i].Ref["pending_action_summary"]) != "" || strings.TrimSpace(rows[i].Ref["pending_action_fingerprint"]) != "" {
+			continue
+		}
+		prev, ok := had[rows[i].SessionKey]
+		if !ok {
+			continue
+		}
+		ref := make(map[string]string, len(rows[i].Ref)+2)
+		for k, v := range rows[i].Ref {
+			ref[k] = v
+		}
+		if prev.summary != "" {
+			ref["pending_action_summary"] = prev.summary
+		}
+		if prev.fp != "" {
+			ref["pending_action_fingerprint"] = prev.fp
+		}
+		rows[i].Ref = ref
+	}
+	return rows
+}
+
 // neverRead says whether no sync has read the session's messages yet: none read since the club started and none
 // stored. What such a read finds is the session's history, not news.
 func (s *Space) neverRead(ctx context.Context, key string) (bool, error) {
@@ -537,6 +729,55 @@ func (s *Space) neverRead(ctx context.Context, key string) (bool, error) {
 	}
 	page, _, err := s.store.Messages(ctx, key, 1, nil)
 	return len(page) == 0, err
+}
+
+// storedWindow is how many of a session's newest stored messages a sync tells the provider about (storedTexts): a
+// little more than one read of the only provider that asks (Gemini Tasks reads its newest 20 turns, 40 messages), so
+// what one read can return is covered without decoding a long session's whole history each sync.
+const storedWindow = 64
+
+// storedHints is storedTexts for a provider that asks for it (provider.StoredTextsWanter), nil for the others. What
+// the store cannot tell is only a hint lost: the sync goes on without it.
+func (s *Space) storedHints(ctx context.Context, a provider.Adapter, key string) (known map[string]int, partial map[string]string) {
+	if w, ok := provider.As[provider.StoredTextsWanter](a, provider.CapStoredTexts); !ok || !w.WantsStoredTexts() {
+		return nil, nil
+	}
+	known, partial, err := s.storedTexts(ctx, key)
+	if err != nil {
+		s.log().Warn("stored texts unread", "space", s.name, "session", key, "err", err)
+		return nil, nil
+	}
+	return known, partial
+}
+
+// storedTexts is what the store already keeps of the session's newest storedWindow messages, for
+// provider.ListOptions: the UTF-16 length of each message kept in full (Known) and the text of each kept only in part,
+// a block flagged truncated (Partial). A provider that reads long messages in extra requests skips or resumes them.
+func (s *Space) storedTexts(ctx context.Context, key string) (known map[string]int, partial map[string]string, err error) {
+	page, _, err := s.store.Messages(ctx, key, storedWindow, nil)
+	if err != nil || len(page) == 0 {
+		return nil, nil, err
+	}
+	known = make(map[string]int, len(page))
+	for _, m := range page {
+		if m.ExternalID == "" {
+			continue
+		}
+		text := m.Text()
+		if slices.ContainsFunc(m.Blocks, func(b protocol.Block) bool { return b.Truncated }) {
+			if partial == nil {
+				partial = map[string]string{}
+			}
+			partial[m.ExternalID] = text
+			continue
+		}
+		n := 0
+		for _, r := range text {
+			n += utf16.RuneLen(r)
+		}
+		known[m.ExternalID] = n
+	}
+	return known, partial, nil
 }
 
 // firstSeenEstimate is the time a message without a time of its own is recorded at when a sync first sees it (0: the
@@ -561,10 +802,11 @@ func firstSeenEstimate(x store.Session, fresh bool, activity int64, approx bool)
 // gives no time (Muse's main chat, a site read from its links: nothing else tells when they change, so they are read
 // at every sync, as when they were listed at the time of the read), sessions whose activity moved since the session
 // was last read (or new ones), sessions with a message or send in the last 30 minutes (a bot's profile time does not
-// move when it posts), the three read least recently, then the other timeless ones. Within each group the ones read
-// least recently go first, and a session stays due until it is read, so sessions take turns when more are due than
-// one sync reads (twenty side chats dated "今天" are always due). activity is the time each session's list row gave
-// (by external id), which counts even when it is too coarse to rank by; listed are the sessions the list named.
+// move when it posts), then other sessions among the three read least recently (which have reserved slots), then the
+// other timeless ones. Within each group the ones read least recently go first, and a session stays due until it is
+// read, so sessions take turns when more are due than one sync reads (twenty side chats dated "今天" are always due).
+// activity is the time each session's list row gave (by external id), which counts even when it is too coarse to rank
+// by; listed are the sessions the list named.
 func (s *Space) sessionsDue(ctx context.Context, acct store.Account, before, sessions []store.Session, activity map[string]int64, listed map[string]bool) ([]store.Session, error) {
 	known := map[string]bool{}
 	for _, x := range before {
@@ -606,14 +848,23 @@ func (s *Space) sessionsDue(ctx context.Context, acct store.Account, before, ses
 	})
 	s.mu.Unlock()
 	rotating = rotating[:min(len(rotating), rotatePerSync)]
+	reserved := make(map[string]bool, len(rotating))
+	for _, x := range rotating {
+		reserved[x.SessionKey] = true
+	}
 	share := min(len(untimed), sessionsPerSync/2)
 	var out []store.Session
 	seen := map[string]bool{}
 	for _, x := range slices.Concat(untimed[:share], changed, hot, rotating, untimed[share:]) {
-		if !seen[x.SessionKey] && len(out) < sessionsPerSync {
-			seen[x.SessionKey] = true
-			out = append(out, x)
+		if seen[x.SessionKey] {
+			continue
 		}
+		if !reserved[x.SessionKey] && len(out)+len(reserved) >= sessionsPerSync {
+			continue
+		}
+		delete(reserved, x.SessionKey)
+		seen[x.SessionKey] = true
+		out = append(out, x)
 	}
 	return out, nil
 }

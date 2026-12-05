@@ -15,7 +15,7 @@ import (
 )
 
 // The assistant's repository tools (repos.go). club_agent_repos_list reads; club_agent_repo_bind and
-// club_agent_repo_authorize write, so the manifest's confirm_always (club_agent_*) has the user confirm each on the
+// club_agent_repo_authorize write, so the manifest's confirm_always has the user confirm each on the
 // phone, with describe's card naming the account, the channel, every repository and what will change. Writes need the
 // account at confirm, follow or auto, and are never bypassed by guarded auto-confirm or a broad gate allow rule.
 const (

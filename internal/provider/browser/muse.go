@@ -79,6 +79,19 @@ const __museRowThread = (row) => {
   }
   return null;
 };
+// __museRowUnread is whether Muse shows a thread row unread (the row's hasUnread prop, the sidebar's dot), null when
+// the row's props do not say; the walk stays within the row as __museRowThread's does.
+const __museRowUnread = (row) => {
+  const fk = Object.keys(row).find(k => k.startsWith("__reactFiber"));
+  let f = fk ? row[fk] : null;
+  for (let d = 0; f && d < 40; d++, f = f.return) {
+    const sn = f.stateNode;
+    if (sn && sn !== row && sn instanceof Element) break;
+    const p = f.memoizedProps;
+    if (p && typeof p === "object" && typeof p.hasUnread === "boolean") return p.hasUnread;
+  }
+  return null;
+};
 const __museOn = (thread) => {
   if (!thread) return location.pathname === "/";
   if (location.pathname.toLowerCase() !== "/thread/" + thread) return false;
@@ -217,12 +230,28 @@ await page.waitForFunction(() => {
 %s
   return !!document.querySelector('[data-testid="hatch-thread-row"]') || !__museSignedIn();
 }, undefined, { timeout: 3000 }).catch(() => {});
+await page.waitForFunction(() => !!document.querySelector('[role="log"][data-hatch-chat-column] [data-message-item]'), undefined, { timeout: 3000 }).catch(() => {});
+// An approval waiting in the status panel (a count on its collapsed handle or tab, "needs approval" in it or on a
+// row): open the panel on its approvals tab so the card below is read. Nothing is opened without that signal.
+for (let i = 0; i < 4; i++) {
+  const s = await page.evaluate(() => {
+%s
+%s
+    return __musePanelStep(false);
+  }).catch(() => null);
+  if (!s || !s.did) break;
+  await new Promise(r => setTimeout(r, 800));
+}
 return await page.evaluate((ARGS) => {
 %s
 %s
 %s
 %s
+%s
   if (!__museSignedIn()) return { error: %s };
+  // A card waiting on the owner in the main chat (the page opens on it): the main session is waiting.
+  let mainCard = null;
+  try { if (__museOn("")) { const f = __museCard("main"); mainCard = f ? f.card : null; } } catch (e) {}
   // An id that more than one row resolves to is not any one row's: every row with it is left out.
   const rows = [...document.querySelectorAll('[data-testid="hatch-thread-row"]')].map(row => ({ row, t: __museRowThread(row) }));
   const count = new Map();
@@ -239,18 +268,27 @@ return await page.evaluate((ARGS) => {
       const v = __norm(s.textContent);
       if (v && v !== title) { when = v; break; }
     }
-    threads.push({ id: t.id, title, when });
+    // A row Muse marks as waiting on an approval ("需要批准" / "Needs approval" in its status or label).
+    let waiting = false;
+    for (const s of row.querySelectorAll("[role='status'], [aria-label], [title]")) {
+      const v = __norm((s.getAttribute('role') === 'status' ? s.textContent : '') + ' ' + (s.getAttribute('aria-label') || '') + ' ' + (s === named ? '' : (s.getAttribute('title') || '')));
+      if (v && v.length <= 120 && /需要.{0,8}(批准|审核)|需要获批|needs?\s+(your\s+)?(approval|review)/i.test(v)) { waiting = true; break; }
+    }
+    threads.push({ id: t.id, title, when, waiting, unread: __museRowUnread(row) });
     if (threads.length >= ARGS.max) break;
   }
-  return { threads };
+  return { threads, mainCard };
 }, ARGS);
-`, challengeJS, museAuthJS, challengeJS, museAuthJS, sitePrelude, challengeJS, museAuthJS, museThreadJS, museSignedOutJS))
+`, challengeJS, museAuthJS, challengeJS, museAuthJS, sitePrelude, museCardHelpers, sitePrelude, challengeJS, museAuthJS, museThreadJS, museCardHelpers, museSignedOutJS))
 	var r struct {
-		Error   string `json:"error"`
-		Threads []struct {
-			ID    string `json:"id"`
-			Title string `json:"title"`
-			When  string `json:"when"`
+		Error    string       `json:"error"`
+		MainCard *museRawCard `json:"mainCard"`
+		Threads  []struct {
+			ID      string `json:"id"`
+			Title   string `json:"title"`
+			When    string `json:"when"`
+			Waiting bool   `json:"waiting"`
+			Unread  *bool  `json:"unread"`
 		} `json:"threads"`
 	}
 	if err := a.run(ctx, credential, script, &r); err != nil {
@@ -262,12 +300,18 @@ return await page.evaluate((ARGS) => {
 	now := time.Now()
 	// The main chat's row carries no date: its LastActivityMs is 0, so a sync never ranks it by the time of the
 	// read (that put it on top of the list at every sync); its messages, first seen or sent, move it.
+	mainRef := map[string]string{"url": a.site.AppURL}
+	if card := museCardOf(r.MainCard, "main"); card != nil {
+		mainRef["status"] = "waiting"
+		mainRef["pending_action_summary"] = card.Summary
+		mainRef["pending_action_fingerprint"] = card.Fingerprint
+	}
 	out := []provider.RemoteSession{{
 		ExternalID: "main",
 		Title:      a.site.Label,
 		Kind:       protocol.KindMain,
 		CanSend:    true,
-		Ref:        map[string]string{"url": a.site.AppURL},
+		Ref:        mainRef,
 	}}
 	for _, t := range r.Threads {
 		id := strings.ToLower(strings.TrimSpace(t.ID))
@@ -278,7 +322,7 @@ return await page.evaluate((ARGS) => {
 		if title == "" {
 			title = museUntitled
 		}
-		out = append(out, provider.RemoteSession{
+		rs := provider.RemoteSession{
 			ExternalID:       id,
 			Title:            title,
 			Kind:             protocol.KindSide,
@@ -286,10 +330,58 @@ return await page.evaluate((ARGS) => {
 			LastActivityMs:   museActivityMs(t.When, now),
 			ActivityApprox:   true,
 			CanSend:          true,
-			Ref:              map[string]string{"url": "https://muse.ai/thread/" + id},
-		})
+			Ref:              museThreadRef(id, t.Waiting),
+		}
+		if t.Unread != nil {
+			rs.UnreadKnown = true
+			if *t.Unread {
+				rs.Unread = 1
+			}
+		}
+		out = append(out, rs)
 	}
 	return out, nil
+}
+
+// museThreadRef is a side chat's Ref: its URL, and status waiting when its row says an approval waits on the owner
+// (the card itself is read when the session is inspected).
+func museThreadRef(id string, waiting bool) map[string]string {
+	ref := map[string]string{"url": "https://muse.ai/thread/" + id}
+	if waiting {
+		ref["status"] = "waiting"
+	}
+	return ref
+}
+
+// readingClearsUnread: Muse is read from the thread's own page (listMessages opens it), which Muse takes as the
+// owner opening it, so a sync's read clears Muse's unread mark itself.
+func (museSite) readingClearsUnread() bool { return true }
+
+// clearUnread marks a side chat read as Muse does when the owner opens it: Muse has no read call the page can make
+// (its backend is an encrypted socket), so the thread's page is opened once, as a sync's read does, and nothing
+// else: nothing is typed, sent or clicked.
+func (museSite) clearUnread(ctx context.Context, a *Adapter, credential string, session provider.SessionRef) error {
+	thread, url, err := museThread(a, session)
+	if err != nil || thread == "" {
+		return nil
+	}
+	script := siteScript(url, "", map[string]any{"thread": thread}, fmt.Sprintf(`
+%s;
+return await page.evaluate((ARGS) => {
+%s
+%s
+%s
+  if (!__museSignedIn()) return { error: %s };
+  return __museOn(ARGS.thread) ? {} : { error: "no thread" };
+}, ARGS);
+`, museWaitJS(20000), challengeJS, museAuthJS, museThreadJS, museSignedOutJS))
+	var r struct {
+		Error string `json:"error"`
+	}
+	if err := a.run(ctx, credential, script, &r); err != nil {
+		return err
+	}
+	return dotsError(r.Error)
 }
 
 // museUntitled is the title of every side chat the panel gives none. The row carries nothing else that is both

@@ -49,6 +49,16 @@ const (
 // geminiMaxTurns is the most turns one read asks for.
 const geminiMaxTurns = 20
 
+const (
+	// geminiReadBudget is the byte budget of one messages page: under browser.run's 60000-byte answer with room for
+	// the wrapper ({busy, authUser, console}).
+	geminiReadBudget = 48000
+	// geminiPartBudget is the byte budget of one continuation part of a long message.
+	geminiPartBudget = 40000
+	// geminiMaxPartRuns bounds the browser runs spent completing one page of messages.
+	geminiMaxPartRuns = 8
+)
+
 // geminiMaxChats is the most plain conversations listed as side chats.
 const geminiMaxChats = 30
 
@@ -73,7 +83,7 @@ const (
 	// geminiSendSel is the send button, shown while the composer holds text.
 	geminiSendSel = `button[aria-label="发送"]:not([disabled]), button[aria-label="Send message" i]:not([disabled]), button.send-button:not([disabled])`
 	// geminiStopSel is the stop button, shown in place of the send button while an answer is being written.
-	geminiStopSel = `button[aria-label="停止回答"], button[aria-label="Stop response" i], button.stop`
+	geminiStopSel = `button[aria-label="停止回答"], button[aria-label="Stop response" i], button.stop, gem-icon-button.stop button`
 	// geminiQuerySel is one of the user's turns on the page.
 	geminiQuerySel = `user-query`
 	// geminiQueryTextSel is a turn's text (its lines; the turn also carries a screen reader's label with "你说").
@@ -139,7 +149,10 @@ const __mainID = () => __readScoped((typeof ARGS !== "undefined" && ARGS && ARGS
 const __ms = t => Array.isArray(t) ? t[0] * 1000 + Math.floor((t[1] || 0) / 1e6) : 0;
 const __tasks = async (statuses, n) => {
   const v = await __rpc("MaZiqc", [n || 30, null, [null, null, 1, null, null, null, null, null, null, 1, null, statuses]]);
-  return ((v && v[2]) || []).filter(c => typeof c[0] === "string").map(c => ({ id: c[0].replace(/^c_/, ""), title: c[1] || "", at: __ms(c[5]) }));
+  // c[6] is the conversation's unread metadata: [null, 1] while Gemini shows it unread (the sidebar's badge), null
+  // or [[id, ""], 0] once read.
+  return ((v && v[2]) || []).filter(c => typeof c[0] === "string").map(c => ({ id: c[0].replace(/^c_/, ""), title: c[1] || "", at: __ms(c[5]),
+    unread: Array.isArray(c[6]) && c[6][1] === 1 ? 1 : 0, unreadKnown: c.length > 6 && (c[6] === null || Array.isArray(c[6])) }));
 };
 const __allTasks = async n => {
   const out = [];
@@ -164,6 +177,12 @@ if (!__geminiBusy) {
 const __out = await page.evaluate(async (ARGS) => {
 %s
   try {
+    // A legacy credential pinned to the account it was paired as refuses a page signed in as anyone else.
+    if (ARGS && ARGS.targetEmail) {
+      __wiz();
+      const __cur = __accountInfo();
+      if (__cur.email !== ARGS.targetEmail) throw new Error("account mismatch");
+    }
 %s
   } catch (e) {
     return { error: String((e && e.message) || e) };
@@ -176,9 +195,9 @@ return __out;
 `, geminiStopSel, openJS(gotoURL, geminiStay), geminiPrelude, body, a, geminiStopSel)
 }
 
-// geminiScriptFor runs body against target: legacy credentials keep geminiScript's exact /app behavior, while
-// multi-account credentials route to /u/<n>/app, heal index drift by email, and abort with "account mismatch" if
-// the page does not belong to target.email.
+// geminiScriptFor runs body against target: unpinned legacy credentials keep geminiScript's exact /app behavior,
+// while multi-account and pinned legacy credentials route to /u/<n>/app, heal index drift by email, and abort with
+// "account mismatch" if the page does not belong to target.wantEmail().
 func geminiScriptFor(target geminiAccountTarget, args map[string]any, body string) string {
 	if args == nil {
 		args = map[string]any{}
@@ -187,11 +206,14 @@ func geminiScriptFor(target geminiAccountTarget, args map[string]any, body strin
 		args["mainKey"] = target.mainKey
 	}
 	if !target.hasExplicitAccount() {
+		if e := target.wantEmail(); e != "" {
+			args["targetEmail"] = e
+		}
 		return geminiScript(geminiOrigin+"/app", args, body)
 	}
-	args["targetEmail"] = target.email
+	args["targetEmail"] = target.wantEmail()
 	a, _ := json.Marshal(args)
-	targetEmailJSON, _ := json.Marshal(target.email)
+	targetEmailJSON, _ := json.Marshal(target.wantEmail())
 	return fmt.Sprintf(`
 %s
 const __acct = await __ensureGeminiAccount(page, %s, %d, "/app", true);
@@ -216,8 +238,11 @@ return __out;
 `, geminiEnsureAccountHelpersJS(), targetEmailJSON, target.authUser, geminiPrelude, body, a, geminiStopSel)
 }
 
-// geminiStay is any gemini.google.com page (openJS).
-const geminiStay = `^https://gemini\.google\.com/`
+// geminiStay is any gemini.google.com page of the default account (openJS): a legacy tab that drifted to another
+// signed-in account's /u/<n> (n > 0, with or without a path, query or fragment after it) is moved back, since __rpc
+// posts to the page's own account. The negative lookahead is JavaScript RegExp only; never compile it with Go's
+// regexp.
+const geminiStay = `^https://gemini\.google\.com/(?!u/[1-9]\d*(?:[/?#]|$))`
 
 // geminiError maps a script's error string to the provider's error, as dotsError does.
 func geminiError(msg string) error {
@@ -228,6 +253,10 @@ func geminiError(msg string) error {
 		return &provider.Error{Code: provider.CodeAuthFailed}
 	case "model unavailable":
 		return &provider.Error{Code: provider.CodeModelUnavailable}
+	case "no pending action":
+		return &provider.Error{Code: provider.CodeNoPendingAction}
+	case "fingerprint mismatch":
+		return &provider.Error{Code: provider.CodeFingerprintMismatch}
 	}
 	return dotsError(msg)
 }
@@ -259,7 +288,7 @@ func (geminiSite) verify(ctx context.Context, a *Adapter, credential string) (pr
 	if email == "" {
 		return provider.RemoteAccount{}, &provider.Error{Code: provider.CodeAuthFailed}
 	}
-	if target.email != "" && email != target.email {
+	if want := target.wantEmail(); want != "" && email != want {
 		return provider.RemoteAccount{}, &provider.Error{Code: provider.CodeAuthFailed}
 	}
 	a.noteAuthUser(target.cred, r.AuthUser)
@@ -272,6 +301,10 @@ type geminiTask struct {
 	Title  string `json:"title"`
 	At     int64  `json:"at"`
 	Status string `json:"status"`
+	// Unread is 1 while Gemini shows the conversation unread (MaZiqc's unread metadata, the sidebar's badge), 0 once
+	// read; UnreadKnown says the row carried it.
+	Unread      int  `json:"unread"`
+	UnreadKnown bool `json:"unreadKnown"`
 }
 
 // listSessions is the main chat, the account's other conversations (side chats of main) and its tasks. The tasks
@@ -342,12 +375,10 @@ func (geminiSite) listSessions(ctx context.Context, a *Adapter, credential strin
 		if id == mainID {
 			// The main chat's own conversation is main, not a side chat of it.
 			out[0].LastActivityMs = t.At
+			out[0].Unread, out[0].UnreadKnown = t.Unread, t.UnreadKnown
 			continue
 		}
-		title := strings.TrimSpace(t.Title)
-		if title == "" {
-			title = "Gemini 对话"
-		}
+		title := geminiListedTitle(t.Title, "", "Gemini 对话")
 		out = append(out, provider.RemoteSession{
 			ExternalID:       id,
 			Title:            title,
@@ -356,6 +387,8 @@ func (geminiSite) listSessions(ctx context.Context, a *Adapter, credential strin
 			LastActivityMs:   t.At,
 			CanSend:          true,
 			Ref:              map[string]string{"url": geminiAppURL(prefix, id)},
+			Unread:           t.Unread,
+			UnreadKnown:      t.UnreadKnown,
 		})
 	}
 	// Gemini's own tasks (an id the sidebar listed as a plain chat stays the side chat it was listed as, unless
@@ -366,11 +399,10 @@ func (geminiSite) listSessions(ctx context.Context, a *Adapter, credential strin
 			continue
 		}
 		seen[id] = true
-		title := strings.TrimSpace(t.Title)
-		if title == "" {
-			title = cmp.Or(strings.TrimSpace(started[id].Title), geminiTaskTitle)
-		}
-		out = append(out, geminiTaskSession(prefix, id, title, t.At, t.Status))
+		title := geminiListedTitle(t.Title, started[id].Title, geminiTaskTitle)
+		ts := geminiTaskSession(prefix, id, title, t.At, t.Status)
+		ts.Unread, ts.UnreadKnown = t.Unread, t.UnreadKnown
+		out = append(out, ts)
 	}
 	// A task Ensemble just started that Gemini does not list yet (its sidebar lags behind the new conversation).
 	now := time.Now().UnixMilli()
@@ -406,12 +438,37 @@ type geminiMessage struct {
 	At    int64  `json:"at"`
 	Owner bool   `json:"owner"`
 	Text  string `json:"text"`
+	// Truncated says Text is the beginning of the message the page could not answer in full; FullChars is its whole
+	// length in UTF-16 code units.
+	Truncated bool `json:"truncated"`
+	FullChars int  `json:"full_chars"`
+}
+
+// geminiOmitted is a message too old to fit in the page's byte budget (fitJS).
+type geminiOmitted struct {
+	ID    string `json:"id"`
+	Chars int    `json:"chars"`
+	At    int64  `json:"at"`
+	Owner bool   `json:"owner"`
+}
+
+// geminiPart is one continuation part of a long message (fitJS's __fitPart).
+type geminiPart struct {
+	ID         string `json:"id"`
+	Offset     int    `json:"offset"`
+	Text       string `json:"text"`
+	TotalChars int    `json:"total_chars"`
+	Done       bool   `json:"done"`
+	// Mismatch says the message's text no longer has the requested tail right before offset: it changed since.
+	Mismatch bool `json:"mismatch,omitempty"`
 }
 
 // geminiTurnsJS reads ARGS.task's (the main chat's for "main") newest ARGS.turns turns into messages (oldest first,
-// within a byte budget, as dotsMessagesJS does); a running task's newest answer is left out until it is done, so a
-// half-written answer is never kept.
-const geminiTurnsJS = `
+// within the byte budget ARGS.budget, fitJS), listing the older ones that did not fit in omitted; a running task's
+// newest answer is left out until it is done, so a half-written answer is never kept. With ARGS.part ({id, offset,
+// tail}) it reads part instead: that message's text from offset within the budget (null when the message is not
+// there, {mismatch: true} when its text before offset is not tail any more).
+const geminiTurnsJS = fitJS + `
     // The main chat reads the conversation the page keeps for it, and nothing before its first send.
     const isMain = ARGS.task === "main";
     const task = isMain ? __mainID() : ARGS.task;
@@ -427,22 +484,41 @@ const geminiTurnsJS = `
       const user = t[2] && t[2][0] && t[2][0][0];
       if (turnId && typeof user === "string") all.push({ id: turnId + ":u", at, owner: true, text: user });
       const cand = t[3] && t[3][0] && t[3][0][0];
-      const answer = cand && cand[1] && cand[1][0];
+      let answer = cand && cand[1] && cand[1][0];
       const newest = i === arr.length - 1;
+      if (cand && typeof answer === "string") {
+        // hNvQHb puts a placeholder URL (http(s)://googleusercontent.com/action_card_content/N) in cand[1][0] for
+        // in-page interactive action/approval cards (e.g. Run Command Allow / Don't allow). Replace bare placeholder
+        // URLs with an explicit marker (and any readable text found alongside it in cand) so callers know a live
+        // confirmation card exists and should inspect pending_action.
+        const cardRe = /https?:\/\/googleusercontent\.com\/action_card_content\/\d+/gi;
+        if (cardRe.test(answer)) {
+          const extras = [];
+          const walkCand = (node, depth) => {
+            if (!node || depth > 5 || extras.length >= 6) return;
+            if (typeof node === "string") {
+              const s = node.trim();
+              if (!s || s === answer || /^https?:\/\//i.test(s) || /^rc_[A-Za-z0-9_-]+$/.test(s) || s.length < 2 || s.length > 600) return;
+              if (/(?:run\s+command|allow|don['’]?t\s+allow|运行命令|执行命令|确认)/i.test(s) && !extras.includes(s)) extras.push(s);
+              return;
+            }
+            if (Array.isArray(node)) {
+              for (const item of node) walkCand(item, depth + 1);
+            }
+          };
+          walkCand(cand.slice(2), 0);
+          const marker = extras.length ? ("[待确认操作卡片] " + extras.join(" | ")) : "[待确认操作卡片：请检查 pending_action 获取完整命令与指纹]";
+          answer = answer.replace(cardRe, marker);
+        }
+      }
       if (cand && typeof answer === "string" && !(newest && running)) all.push({ id: String(cand[0] || turnId + ":a"), at: at + 1, owner: false, text: answer });
     });
-    const enc = new TextEncoder();
-    let budget = ARGS.budget || 40000;
-    const messages = [];
-    for (let i = all.length - 1; i >= 0; i--) {
-      const n = enc.encode(JSON.stringify(all[i])).length;
-      if (n > budget) {
-        if (messages.length === 0) { all[i].text = all[i].text.slice(0, Math.floor(budget / 4)); messages.unshift(all[i]); }
-        break;
-      }
-      budget -= n;
-      messages.unshift(all[i]);
+    let part;
+    if (ARGS.part) {
+      const m = all.find(x => x.id === ARGS.part.id);
+      part = m ? __fitPart(m, ARGS.part.offset || 0, ARGS.budget || 40000, ARGS.part.tail) : null;
     }
+    const { messages, omitted } = ARGS.part ? { messages: [], omitted: [] } : __fitBudget(all, ARGS.budget || 40000);
 `
 
 func geminiTarget(session provider.SessionRef) string {
@@ -462,11 +538,12 @@ func (geminiSite) listMessages(ctx context.Context, a *Adapter, credential strin
 	var r struct {
 		Error    string          `json:"error"`
 		Messages []geminiMessage `json:"messages"`
+		Omitted  []geminiOmitted `json:"omitted"`
 		AuthUser *int            `json:"authUser"`
 	}
-	script := geminiScriptFor(target, map[string]any{"task": id, "turns": turns, "checkRunning": true, "mainKey": target.mainKey},
+	script := geminiScriptFor(target, map[string]any{"task": id, "turns": turns, "checkRunning": true, "mainKey": target.mainKey, "budget": geminiReadBudget},
 		geminiTurnsJS+`
-    return { messages };
+    return { messages, omitted };
 `)
 	if err := a.run(ctx, credential, script, &r); err != nil {
 		return provider.RemotePage{}, err
@@ -475,24 +552,156 @@ func (geminiSite) listMessages(ctx context.Context, a *Adapter, credential strin
 		return provider.RemotePage{}, err
 	}
 	a.noteAuthUser(target.cred, r.AuthUser)
-	out := make([]provider.RemoteMessage, 0, len(r.Messages))
+	role := func(owner bool) string {
+		if owner {
+			return protocol.RoleUser
+		}
+		return protocol.RoleAssistant
+	}
+	// A message the page could not answer in full is read in parts, within geminiMaxPartRuns runs for the whole
+	// page; what is still incomplete stays flagged truncated and is completed by a later sync (the store keeps the
+	// longest copy). What the caller already keeps in full (opts.Known) is not read again, and what it keeps only the
+	// beginning of (opts.Partial) is resumed from where that ends, so every sync gets further.
+	runs := geminiMaxPartRuns
+	// resume is where reading message id starts: the page's cut, or the stored beginning when it is longer.
+	resume := func(id, cut string) string {
+		if p, ok := opts.Partial[id]; ok && len(p) > len(cut) && strings.HasPrefix(p, cut) {
+			return p
+		}
+		return cut
+	}
+	out := make([]provider.RemoteMessage, 0, len(r.Messages)+len(r.Omitted))
 	for _, m := range r.Messages {
-		if m.ID == "" || strings.TrimSpace(m.Text) == "" {
+		if m.ID == "" || (!m.Truncated && strings.TrimSpace(m.Text) == "") {
 			continue
 		}
-		role := protocol.RoleAssistant
-		if m.Owner {
-			role = protocol.RoleUser
+		block := protocol.Block{Type: "text", Text: m.Text}
+		if m.Truncated {
+			if k, ok := opts.Known[m.ID]; ok && k >= m.FullChars {
+				// Kept in full already: the page's beginning, flagged truncated, never replaces it (store.keepStored).
+				block.Truncated, block.FullChars = true, m.FullChars
+			} else {
+				text, complete, total, _ := geminiSite{}.fetchMessageText(ctx, a, credential, target, id, turns, m.ID, resume(m.ID, m.Text), m.Text, &runs)
+				block.Text = text
+				if !complete {
+					block.Truncated, block.FullChars = true, max(m.FullChars, total)
+				}
+			}
+			if strings.TrimSpace(block.Text) == "" {
+				continue
+			}
 		}
 		out = append(out, provider.RemoteMessage{
 			ExternalID:   m.ID,
-			Role:         role,
-			Blocks:       []protocol.Block{{Type: "text", Text: m.Text}},
+			Role:         role(m.Owner),
+			Blocks:       []protocol.Block{block},
 			CreateTimeMs: m.At,
 			Position:     m.At,
 		})
 	}
+	added := false
+	for _, o := range r.Omitted { // newest first
+		if runs <= 0 {
+			break
+		}
+		// An empty message has nothing to read; one kept in full already is not read again, so the runs reach
+		// further back each sync until every omitted message is kept.
+		if o.ID == "" || o.Chars <= 0 {
+			continue
+		}
+		if k, ok := opts.Known[o.ID]; ok && k >= o.Chars {
+			continue
+		}
+		text, complete, total, err := geminiSite{}.fetchMessageText(ctx, a, credential, target, id, turns, o.ID, resume(o.ID, ""), "", &runs)
+		if err != nil || strings.TrimSpace(text) == "" {
+			continue
+		}
+		block := protocol.Block{Type: "text", Text: text}
+		if !complete {
+			block.Truncated, block.FullChars = true, max(o.Chars, total)
+		}
+		out = append(out, provider.RemoteMessage{
+			ExternalID:   o.ID,
+			Role:         role(o.Owner),
+			Blocks:       []protocol.Block{block},
+			CreateTimeMs: o.At,
+			Position:     o.At,
+		})
+		added = true
+	}
+	if added {
+		slices.SortStableFunc(out, func(x, y provider.RemoteMessage) int { return cmp.Compare(x.Position, y.Position) })
+	}
 	return provider.RemotePage{Messages: out}, nil
+}
+
+// fetchMessageText completes one message the page could not answer in full: it reads parts of at most
+// geminiPartBudget bytes of message id of task (within its newest turns turns) from the end of have until done, each
+// run taken from *runs. Each part checks the end of the text so far against the message's (fitJS's __fitPart): when
+// the message changed since (edited or regenerated), have is dropped and the read starts over from cut (the page's
+// own beginning of it), and then from the start, so a stale beginning is never stitched to a new end. The text so
+// far, whether it is complete and the whole text's length (UTF-16 units, 0 when no part said it) are returned; an
+// error is the first part's only.
+func (geminiSite) fetchMessageText(ctx context.Context, a *Adapter, credential string, target geminiAccountTarget, task string, turns int, id, have, cut string, runs *int) (text string, complete bool, total int, err error) {
+	// starts are the beginnings to read on from, in order, each tried when the one before it no longer matches.
+	starts := []string{have}
+	if cut != have {
+		starts = append(starts, cut)
+	}
+	if cut != "" {
+		starts = append(starts, "")
+	}
+	text = starts[0]
+	from := len16(text)
+	for got := false; *runs > 0; got = true {
+		*runs--
+		var r struct {
+			Error    string      `json:"error"`
+			Part     *geminiPart `json:"part"`
+			AuthUser *int        `json:"authUser"`
+		}
+		part := map[string]any{"id": id, "offset": from}
+		if text != "" {
+			part["tail"] = tail16(text)
+		}
+		script := geminiScriptFor(target, map[string]any{"task": task, "turns": turns, "checkRunning": false, "mainKey": target.mainKey,
+			"budget": geminiPartBudget, "part": part}, geminiTurnsJS+`
+    return { part };
+`)
+		err := a.run(ctx, credential, script, &r)
+		if err == nil {
+			err = geminiError(r.Error)
+		}
+		if err == nil && r.Part != nil && r.Part.Mismatch {
+			a.noteAuthUser(target.cred, r.AuthUser)
+			if len(starts) > 1 {
+				starts = starts[1:]
+				text, from, total = starts[0], len16(starts[0]), 0
+				continue
+			}
+			return text, false, total, nil // the start (offset 0, no tail) always matches
+		}
+		if err == nil && (r.Part == nil || r.Part.Offset != from) {
+			err = &provider.Error{Code: provider.CodeNotFound}
+		}
+		if err != nil {
+			if got {
+				err = nil
+			}
+			return text, false, total, err
+		}
+		a.noteAuthUser(target.cred, r.AuthUser)
+		text += r.Part.Text
+		from += len16(r.Part.Text)
+		total = r.Part.TotalChars
+		if r.Part.Done {
+			return text, true, total, nil
+		}
+		if r.Part.Text == "" {
+			return text, false, total, nil
+		}
+	}
+	return text, false, total, nil
 }
 
 func (geminiSite) send(ctx context.Context, a *Adapter, credential string, session provider.SessionRef, msg provider.Outgoing) (provider.SendResult, error) {
@@ -569,7 +778,7 @@ func geminiSendScriptWithModelFor(target geminiAccountTarget, id, text, model st
 		"model":        strings.TrimSpace(model),
 		"answerWaitMs": geminiAnswerWaitMs,
 		"budgetMs":     int((geminiSendTimeout - 10*time.Second) / time.Millisecond),
-		"targetEmail":  target.email,
+		"targetEmail":  target.wantEmail(),
 		"authUser":     target.authUser,
 		"scoped":       target.hasExplicitAccount(),
 	})
@@ -811,7 +1020,7 @@ return out;
 func (geminiSite) readQuota(ctx context.Context, a *Adapter, credential string) ([]provider.QuotaReading, error) {
 	target := a.geminiTarget(credential)
 	qArgs, _ := json.Marshal(map[string]any{
-		"targetEmail": target.email,
+		"targetEmail": target.wantEmail(),
 		"authUser":    target.authUser,
 		"scoped":      target.hasExplicitAccount(),
 		"maxProbe":    geminiMaxProbeAccounts,
@@ -895,6 +1104,10 @@ try {
   };
   if (!QARGS.scoped) {
     out = await readUsagePage("https://gemini.google.com/usage?hl=en");
+    // A legacy credential pinned to its paired account never reports another account's quota, nor one of a page
+    // that does not say whose it is (fails closed).
+    const pinned = String(QARGS.targetEmail || "").trim().toLowerCase();
+    if (pinned && out && !out.error && String(out.email || "").trim().toLowerCase() !== pinned) out = { error: "account mismatch" };
   } else {
     // Always verify and resolve the target Google account (with drift healing) on the isolated temp page before
     // reading /u/<idx>/usage?hl=en so another account's quota can never leak even if /usage omits WIZ email metadata.
@@ -970,4 +1183,32 @@ return out;
 type geminiUsageWindow struct {
 	Used     *float64 `json:"used"`
 	ResetsAt float64  `json:"resetsAt"`
+}
+
+// clearUnread marks a conversation read as Gemini does when the owner opens it: the page's own MUAZcd RPC updating
+// only the conversation's unread_metadata ([null, [["unread_metadata"]], ["c_<id>", …, [["c_<id>", ""], 0]]]),
+// called from any loaded Gemini page of the account, so nothing is opened or reloaded. Nothing is sent and the
+// conversation is untouched.
+func (geminiSite) clearUnread(ctx context.Context, a *Adapter, credential string, session provider.SessionRef) error {
+	target := a.geminiTarget(credential)
+	id := geminiTarget(session)
+	if id == "" {
+		return nil
+	}
+	var r struct {
+		Error    string `json:"error"`
+		AuthUser *int   `json:"authUser"`
+	}
+	script := geminiScriptFor(target, map[string]any{"task": id, "mainKey": target.mainKey}, `
+    const raw = ARGS.task === "main" ? __mainID() : ARGS.task;
+    if (!raw) return {};
+    const cid = "c_" + String(raw).replace(/^c_/, "");
+    await __rpc("MUAZcd", [null, [["unread_metadata"]], [cid, null, null, null, null, null, [[cid, ""], 0]]]);
+    return {};
+`)
+	if err := a.run(ctx, credential, script, &r); err != nil {
+		return err
+	}
+	a.noteAuthUser(target.cred, r.AuthUser)
+	return geminiError(r.Error)
 }

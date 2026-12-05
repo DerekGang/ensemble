@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/ensemble/internal/protocol"
@@ -70,6 +71,10 @@ type Club struct {
 	browserGates *browserGates
 	ctx          context.Context
 	stop         context.CancelFunc
+	// unreadSync is the UnreadSync in force (SetUnreadSync), "" for the default.
+	unreadSync atomic.Value
+	// sendFailed is SetSendFailed's function, nil for none.
+	sendFailed atomic.Pointer[func(space string, row store.Outbox)]
 
 	mu      sync.Mutex
 	spaces  map[string]*Space
@@ -137,7 +142,7 @@ func (c *Club) Now() time.Time { return c.opts.Now() }
 // Info is club.info's answer.
 func (c *Club) Info() protocol.ClubInfo {
 	return protocol.ClubInfo{Version: c.opts.Version, ProtocolVersion: protocol.Version,
-		Providers: c.opts.Registry.List(), Browser: false}
+		Providers: c.opts.Registry.List(), Browser: c.opts.Registry.HasBrowser()}
 }
 
 // Space opens a space (once; later calls get the same one). Opening recovers its outbox: sends claimed before a
@@ -216,7 +221,10 @@ func (c *Club) after(d time.Duration, f func()) {
 	c.timers[t] = struct{}{}
 }
 
-// Close stops polling, follow-ups and watches, waits for those running, then runs Options.OnClose.
+// Close stops polling, follow-ups and watches, waits for those running, then runs Options.OnClose and closes the
+// registry's providers that hold something open (an out-of-process plugin's program), so a plugin stops with the club.
+// Closing a built-in provider is a no-op, so clubs that share a registry are unaffected; the registry is closed once,
+// however often Close is called, and a plugin closed this way would only start its program again if it were called.
 func (c *Club) Close() {
 	c.stop()
 	c.mu.Lock()
@@ -233,5 +241,20 @@ func (c *Club) Close() {
 		if c.opts.OnClose != nil {
 			c.opts.OnClose()
 		}
+		// The club is going away whatever a provider answers, so a provider that fails to close is only logged.
+		if err := c.opts.Registry.Close(); err != nil {
+			c.opts.Log.Warn("closing providers", "err", err)
+		}
 	})
+}
+
+// SetSendFailed sets who is told of a send that failed after its sender had its answer (a send recovered after a
+// restart, an unconfirmed send the provider or a later check found not delivered), which nobody else sees fail.
+// f must not block; nil tells nobody.
+func (c *Club) SetSendFailed(f func(space string, row store.Outbox)) {
+	if f == nil {
+		c.sendFailed.Store(nil)
+		return
+	}
+	c.sendFailed.Store(&f)
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/ensemble/internal/core"
 	"github.com/nwverse/ensemble/internal/names"
+	"github.com/nwverse/ensemble/internal/plugin"
 	"github.com/nwverse/ensemble/internal/protocol"
 	"github.com/nwverse/ensemble/internal/provider"
 	"github.com/nwverse/ensemble/internal/provider/browser"
@@ -677,7 +678,7 @@ func pairedSection(r *ext.UIRequest, l lang, c clock, at string, accts []protoco
 			line = compactLine(l, acct, c)
 		}
 		paired.Items = append(paired.Items, withAvatar(r, l, &acct, acct.Provider, wire.Component{Type: "row", Key: "acct-" + acct.AccountID, Icon: "person",
-			Title: accountTitle(l, acct), Subtitle: line, Badge: statusBadge(l, acct), Action: openAccount(l, at, acct)}))
+			Title: accountTitle(l, acct), Subtitle: line, Value: chatgptModeLabel(l, acct.Provider), Badge: statusBadge(l, acct), Action: openAccount(l, at, acct)}))
 	}
 	switch {
 	case len(paired.Items) == 0:
@@ -889,6 +890,9 @@ func (a *accounts) addSections(r *ext.UIRequest, l lang, at string, providers []
 	for _, s := range browserProviders {
 		c := row(s.Provider, l.t("用那台电脑上登录好的 ", "Through ")+siteHost(s.AppURL)+l.t("。", " signed in on that computer."),
 			pageState{Page: pageBrowserPair, Provider: s.Provider})
+		if b := chatgptModeBadge(r, l, s.Provider); b != nil {
+			c.Badge = b
+		}
 		if !available[s.Provider] {
 			c = off(c, l.t("要先在 ", "Switch on ")+settingsPath(l)+l.t(" 里打开「"+settingBrowser+"」。", " → \""+settingBrowser+"\"."))
 		}
@@ -921,12 +925,74 @@ func (a *accounts) addSections(r *ext.UIRequest, l lang, at string, providers []
 	}
 	keys.Items = append(keys.Items, m)
 	sections := []wire.Section{signIn, web, keys}
+	if plugins := a.pluginRows(r, l, at); len(plugins) > 0 {
+		sections = append(sections, wire.Section{Title: l.t("插件", "Plugins"),
+			Footer: l.t("插件是你自己装到 Persona 上的第三方程序，这些账号由它来连接；凭据只会交给对应的插件。",
+				"A plugin is a third-party program you installed on your Persona that connects these accounts; a credential goes only to its plugin."),
+			Items: plugins})
+	}
 	if available[echo.Name] {
 		sections = append(sections, wire.Section{Title: l.t("先试试", "Try it first"), Items: []wire.Component{
 			row(echo.Name, l.t("不用真账号：你发什么它就回什么，不连任何网站。", "No real account: it answers with what you send and reaches nothing."),
 				pageState{Page: pagePair, Provider: echo.Name})}})
 	}
 	return sections
+}
+
+// pluginRows are the ways to add an account at an out-of-process plugin (provider.OriginPlugin), in the order they
+// were registered: each is paired by pasting a credential (pairView). None when no plugin is registered.
+func (a *accounts) pluginRows(r *ext.UIRequest, l lang, at string) []wire.Component {
+	var rows []wire.Component
+	for _, d := range a.club.Registry().Describe() {
+		if d.Origin != provider.OriginPlugin {
+			continue
+		}
+		label := pluginLabel(l, d)
+		subtitle := strings.TrimSpace(l.t("第三方插件 · ", "Third-party plugin · ") + d.Name + " " + d.Version)
+		var badge *wire.Badge
+		if d.Sandbox == plugin.SandboxNone {
+			// This system cannot confine the plugin's program: it can read what the extension itself can.
+			subtitle += l.t(" · 未隔离：可读取扩展自身能读取的文件", " · Not isolated: it can read the files the extension can")
+			badge = &wire.Badge{Text: l.t("未隔离", "Not isolated"), Tone: wire.ToneCaution}
+		}
+		st := pageState{Page: pagePair, Provider: d.Name}
+		c := withAvatar(r, l, nil, d.Name, wire.Component{Type: "row", Key: "pair-" + d.Name, Icon: "plus", Title: label, Subtitle: subtitle,
+			Badge:  badge,
+			Action: &wire.Action{ID: "open", Push: &wire.Push{UI: at, Title: l.t("添加 ", "Add ") + label, State: ext.EncodeState(st)}}})
+		if c.Avatar != nil {
+			// A plugin has no tile of its own: its letter is its label's, the name the row shows.
+			c.Avatar.Text = string([]rune(label)[:1])
+		}
+		rows = append(rows, c)
+	}
+	return rows
+}
+
+// pluginLabel is how a plugin's descriptor names it: its own label, else its id made readable (providerName).
+func pluginLabel(l lang, d provider.Descriptor) string {
+	if d.Label != "" && d.Label != d.Name {
+		return d.Label
+	}
+	return providerName(l, d.Name)
+}
+
+// plugin is p's descriptor and adapter, and whether p is an out-of-process plugin (provider.OriginPlugin).
+func (a *accounts) plugin(p string) (provider.Descriptor, provider.Adapter, bool) {
+	ad, ok := a.club.Registry().Get(p)
+	if !ok {
+		return provider.Descriptor{}, nil, false
+	}
+	d := provider.Describe(ad)
+	return d, ad, d.Origin == provider.OriginPlugin
+}
+
+// providerName is providerName(l, p), or a plugin's own label: a plugin is not in the label table (names.Brand), and
+// never has a built-in provider's name, so the table's entries are never overridden.
+func (a *accounts) providerName(l lang, p string) string {
+	if d, _, ok := a.plugin(p); ok {
+		return pluginLabel(l, d)
+	}
+	return providerName(l, p)
 }
 
 // siteHost is a site's address as people write it ("claude.ai").
@@ -965,12 +1031,20 @@ func (a *accounts) accountView(ctx context.Context, r *ext.UIRequest, l lang, st
 	// settings page's 账号 it is always the 服务 row, with the avatar on it, as 0.6.3 drew it: the web app, drawing
 	// this page inside its Settings screen, shifted the whole screen up with a header atop a pushed page (a host bug;
 	// TestAccountPageHeadPerEntry pins this).
+	svcRow := wire.Component{Type: "row", Title: l.t("服务", "Service"), Value: providerName(l, acct.Provider)}
+	if b := chatgptModeBadge(r, l, acct.Provider); b != nil {
+		svcRow.Badge = b
+	}
 	info := wire.Section{Items: []wire.Component{
-		withAvatar(r, l, &acct, acct.Provider, wire.Component{Type: "row", Title: l.t("服务", "Service"), Value: providerName(l, acct.Provider)}),
+		withAvatar(r, l, &acct, acct.Provider, svcRow),
 	}}
 	if at == HomeUI && (r.UIVersion == 0 || r.UIVersion >= 4) {
-		info.Items[0] = wire.Component{Type: "header", Key: "head", Title: accountTitle(l, acct),
+		head := wire.Component{Type: "header", Key: "head", Title: accountTitle(l, acct),
 			Subtitle: providerName(l, acct.Provider), Avatar: avatarOf(r, l, &acct, acct.Provider)}
+		if b := chatgptModeBadge(r, l, acct.Provider); b != nil {
+			head.Badges = []wire.Badge{*b}
+		}
+		info.Items[0] = head
 	}
 	if acct.Email != "" && !strings.EqualFold(acct.OwnerName, acct.Email) {
 		// The name above may shorten or omit the email address; keep the full address here.
@@ -1575,7 +1649,7 @@ func (a *accounts) available(p string) bool {
 }
 
 func (a *accounts) pairView(l lang, st pageState) *wire.View {
-	name := providerName(l, st.Provider)
+	name := a.providerName(l, st.Provider)
 	title := l.t("添加 ", "Add ") + name
 	if !a.available(st.Provider) {
 		why := l.t("这个版本没有带上 ", "This version does not include ") + name + l.t("。", ".")
@@ -1601,6 +1675,15 @@ func (a *accounts) pairView(l lang, st pageState) *wire.View {
 	case echo.Name:
 		keyLabel = l.t("随便填一串字", "Any text")
 		keyHelp = l.t("演示账号不连任何网站：填一串以 echo- 开头的字就行，比如 echo-test-001。", "The demo reaches nothing: any text starting with echo-, like echo-test-001.")
+	default:
+		if _, ad, ok := a.plugin(st.Provider); ok {
+			// What to paste is the plugin's to say (its handshake's credential_hint), in its own words.
+			keyLabel = l.t("凭据", "Credential")
+			keyHelp = l.t("按 ", "Paste what ") + name + l.t(" 插件的说明粘贴凭据。", "'s plugin asks for.")
+			if h, ok := ad.(interface{ CredentialHint() string }); ok && strings.TrimSpace(h.CredentialHint()) != "" {
+				keyHelp = strings.TrimSpace(h.CredentialHint())
+			}
+		}
 	}
 	footer := l.t("密钥（API Key）是对方网站给你的一串字符，凭它就能代表你使用服务。它只在添加时提交一次，加密保存在你的 Persona 上，只会发给 ",
 		"A key (API key) is a string the service gives you that acts on your behalf. It is sent once, kept encrypted on your Persona and sent only to ") + sendsTo +
@@ -2025,6 +2108,12 @@ func (a *accounts) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionRe
 		if st.Provider == providerGemini && (len(st.Discovered) > 0 || strings.TrimSpace(r.Values[fieldGeminiAccounts]) != "") {
 			return a.pairGeminiSelection(ctx, r, l, st)
 		}
+		if st.Provider == providerGemini {
+			// A Gemini account is only added as one of the discovered Google accounts: an unscoped pairing would
+			// read whichever Google account the tab happens to show.
+			return refuse(l.t("请先点「查找已登录的 Google 账号」，在找到的账号里勾选要添加的再试",
+				"First tap \"Find signed-in Google accounts\", then select the accounts to add"))
+		}
 		if parseMachineChoice(r.Values[fieldMachine]).MachineID == "" {
 			return refuse(l.t("还没选电脑：在「用哪台电脑」里选一台，再点「检查登录并添加」", "No computer chosen: choose one, then try again"))
 		}
@@ -2082,14 +2171,14 @@ func (a *accounts) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionRe
 		if err != nil {
 			return failed(err, "")
 		}
-		return done(l.t("已把接入说明发给它（电脑编号 "+mid+"）。连上后，请到 Persona 的「机器」页点「这是我的电脑」确认",
-			"Instructions sent ("+mid+"); once it connects, confirm it on the Machines page"))
+		return done(l.t("已把配对指令发给这个助手（电脑编号 "+mid+"）。它连上后，请到 Persona 的「机器」页点「这是我的电脑」完成确认",
+			"Pairing command sent ("+mid+"). Once it connects, confirm \"This is my computer\" on the Machines page."))
 	case actWake:
 		mid, err := a.runWake(ctx, st.Account)
 		if err != nil {
 			return failed(err, "")
 		}
-		return done(l.t("已让它把电脑重新连上（电脑编号 "+mid+"）", "Asked it to reconnect its computer ("+mid+")"))
+		return done(l.t("已向这个助手发送唤醒消息，让云端电脑重新上线（电脑编号 "+mid+"）", "Wake message sent to reconnect the cloud computer ("+mid+")."))
 	case actTermSaveSSH, actTermClearSSH, actTermProbe, actTermStage, actTermPreset, actTermExec, actTermCancel, actTermChatStage, actTermChatSend,
 		actTermComputerRefresh, actTermComputerStage, actTermComputerPreset, actTermComputerRun:
 		return a.handleTerminalAction(ctx, r, l, st, done, refuse, failed)
@@ -2135,6 +2224,41 @@ func accountTitleWithEmail(l lang, a protocol.Account) string {
 // providerName is a service's name as people know it, in l (names.Brand, the one label table).
 func providerName(l lang, p string) string {
 	return names.Brand(string(l), p)
+}
+
+// chatgptModeLabel returns a short mode label telling ChatGPT's three entries apart (工作/Work, 聊天/Chat, Dots),
+// used on account list rows where row.Badge is already occupied by statusBadge.
+func chatgptModeLabel(l lang, provider string) string {
+	switch provider {
+	case "chatgpt_work":
+		return l.t("工作", "Work")
+	case "chatgpt_chat":
+		return l.t("聊天", "Chat")
+	case "dots":
+		return "Dots"
+	}
+	return ""
+}
+
+// chatgptModeBadge returns a native Persona badge for ChatGPT entries on components with an open badge slot
+// (account detail header.Badges, 账号 detail service row, and add-account rows). Uses named colors from UI version 6+
+// (mutually exclusive with Tone per wire.CheckView) and neutral tone on older apps.
+func chatgptModeBadge(r *ext.UIRequest, l lang, provider string) *wire.Badge {
+	label := chatgptModeLabel(l, provider)
+	if label == "" {
+		return nil
+	}
+	if r != nil && (r.UIVersion == 0 || r.UIVersion >= 6) {
+		switch provider {
+		case "chatgpt_work":
+			return &wire.Badge{Text: label, Color: wire.ColorAmber}
+		case "chatgpt_chat":
+			return &wire.Badge{Text: label, Color: wire.ColorBlue}
+		case "dots":
+			return &wire.Badge{Text: label, Color: wire.ColorTeal}
+		}
+	}
+	return &wire.Badge{Text: label, Tone: wire.ToneNeutral}
 }
 
 func statusBadge(l lang, acct protocol.Account) *wire.Badge {

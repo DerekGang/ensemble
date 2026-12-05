@@ -57,9 +57,14 @@ const __session = async () => {
   if (s && s.user && s.accessToken) return s;
   throw new Error(__challenged() ? "human check" : "auth");
 };
+const __did = () => { const m = /(?:^|;\s*)oai-did=([^;]+)/.exec(document.cookie || ""); return m ? decodeURIComponent(m[1]) : ""; };
 const __api = async (s, path, init) => {
   const headers = { Authorization: "Bearer " + s.accessToken, ...(init && init.headers) };
   if (s.account && s.account.id) headers["ChatGPT-Account-Id"] = s.account.id;
+  // The page sends its device id with every backend-api call; without it some lists (conversations) answer 429.
+  const did = __did();
+  if (did) headers["OAI-Device-Id"] = did;
+  // No retry on 429: under ChatGPT's list throttle a retry only keeps it saturated (the Adapter backs off instead).
   const r = await fetch(path, { credentials: "include", ...init, headers });
   if (r.status === 401 || r.status === 403) throw new Error("auth");
   if (!r.ok) throw new Error("http " + r.status);
@@ -110,6 +115,17 @@ func dotsError(msg string) error {
 	default:
 		return &provider.Error{Code: provider.CodeUpstreamError, Retryable: true}
 	}
+}
+
+// dotsReadError is dotsError for a read (a list, a conversation, the models): a 429 there is ChatGPT throttling that
+// read, not the account's quota (provider.Error.ReadLimit), as /wham/usage shows the account allowed meanwhile.
+func dotsReadError(msg string) error {
+	err := dotsError(msg)
+	var pe *provider.Error
+	if errors.As(err, &pe) && pe.Code == provider.CodeRateLimited {
+		pe.ReadLimit = true
+	}
+	return err
 }
 
 func parseTimeMs(s string) int64 {
@@ -172,6 +188,24 @@ type dotItem struct {
 	// the picture scaled down in the page; "" for none, or when AvatarKey names a picture the Adapter already has.
 	Avatar    string `json:"avatar"`
 	AvatarKey string `json:"avatar_key"`
+	// LastReadAt is when the owner last read the Dot's room, LatestAt when its newest item came (the room preview's
+	// last_read_at and message_preview.latest_item_timestamp); the room is unread in ChatGPT while LatestAt is after
+	// LastReadAt. Either "" leaves its unread state unknown.
+	LastReadAt string `json:"last_read_at"`
+	LatestAt   string `json:"latest_at"`
+}
+
+// dotUnread is a listed Dot's unread state as ChatGPT shows it: 1 while its room's newest item is after its read
+// mark, 0 once read; known is false when the list did not say both.
+func dotUnread(d dotItem) (unread int, known bool) {
+	read, latest := parseTimeMs(d.LastReadAt), parseTimeMs(d.LatestAt)
+	if read <= 0 || latest <= 0 {
+		return 0, false
+	}
+	if latest > read {
+		return 1, true
+	}
+	return 0, true
 }
 
 // dotsAvatarMax bounds one Dot's picture as a data URL (names.ownPictureMax is 64 KB; a 128x128 WebP is about 9 KB;
@@ -264,12 +298,14 @@ func (dotsSite) listSessions(ctx context.Context, a *Adapter, credential string)
 	script := dotsScript(dotsOrigin+"/", map[string]any{"have": have, "max": dotsAvatarMax, "budget": dotsAvatarBudget},
 		dotsAvatarJS+`
     const s = await __session();
-    const t = await __api(s, "/backend-api/tbo?limit=25&include_room_preview=false");
+    const t = await __api(s, "/backend-api/tbo?limit=25&include_room_preview=true");
     const have = new Set(ARGS.have || []);
     let budget = ARGS.budget;
     const items = [];
     for (const d of (t.items || [])) {
-      const item = { id: d.id, display_name: d.display_name || "", messaging_room_id: d.messaging_room_id || "", status: d.status || "", updated_at: d.updated_at || "", avatar: "", avatar_key: "" };
+      const rp = d.messaging_room_preview || {};
+      const item = { id: d.id, display_name: d.display_name || "", messaging_room_id: d.messaging_room_id || "", status: d.status || "", updated_at: d.updated_at || "", avatar: "", avatar_key: "",
+        last_read_at: rp.last_read_at || "", latest_at: (rp.message_preview && rp.message_preview.latest_item_timestamp) || "" };
       if (item.id && item.messaging_room_id && (!item.status || item.status === "active")) {
         const p = await __dotAvatar(s, d, have, Math.min(ARGS.max, budget));
         item.avatar_key = p.key || "";
@@ -285,7 +321,7 @@ func (dotsSite) listSessions(ctx context.Context, a *Adapter, credential string)
 	if err := a.run(ctx, credential, script, &r); err != nil {
 		return nil, err
 	}
-	if err := dotsError(r.Error); err != nil {
+	if err := dotsReadError(r.Error); err != nil {
 		return nil, err
 	}
 	out := make([]provider.RemoteSession, 0, len(r.Items))
@@ -303,7 +339,10 @@ func (dotsSite) listSessions(ctx context.Context, a *Adapter, credential string)
 		}
 		avatar := a.dotAvatar(d)
 		pending := avatar == "" && d.AvatarKey != "" && d.Avatar == ""
+		unread, known := dotUnread(d)
 		out = append(out, provider.RemoteSession{
+			Unread:         unread,
+			UnreadKnown:    known,
 			ExternalID:     d.ID,
 			Title:          title,
 			Kind:           kind,
@@ -347,29 +386,21 @@ type dotMessage struct {
 	CreatedAt string `json:"created_at"`
 	Owner     bool   `json:"owner"`
 	Text      string `json:"text"`
+	Truncated bool   `json:"truncated"`  // the text is the beginning of a longer one (fitJS)
+	FullChars int    `json:"full_chars"` // the whole text's length in UTF-16 code units
 }
 
 // dotsMessagesJS reads the room's latest ARGS.limit messages into {messages: [dotMessage]}; s and room are in scope.
-const dotsMessagesJS = `
+const dotsMessagesJS = fitJS + `
     const page = await __api(s, "/backend-api/messaging/rooms/" + encodeURIComponent(room) + "/messages?limit=" + ARGS.limit);
     const me = s.user.id;
     const all = (page.items || []).filter(m => !m.deleted_at).map(m => {
       const who = String(m.account_user_id || "");
       return { id: m.id, created_at: m.created_at || "", owner: who === me || who.startsWith(me + "__") || who.startsWith("user-"), text: (m.content && m.content.text) || "" };
     });
-    // Newest first within a byte budget: browser.run answers at most 60000 bytes, so older messages are left out.
-    const enc = new TextEncoder();
-    let budget = ARGS.budget || 40000;
-    const messages = [];
-    for (let i = all.length - 1; i >= 0; i--) {
-      const n = enc.encode(JSON.stringify(all[i])).length;
-      if (n > budget) {
-        if (messages.length === 0) { all[i].text = all[i].text.slice(0, Math.floor(budget / 4)); messages.unshift(all[i]); }
-        break;
-      }
-      budget -= n;
-      messages.unshift(all[i]);
-    }
+    // Newest first within a byte budget: browser.run answers at most 60000 bytes, so older messages are left out
+    // and a newest message too long for it is marked truncated.
+    const { messages } = __fitBudget(all, ARGS.budget || 40000);
 `
 
 // dotsRoomJS finds the room of ARGS.dot: from ARGS.room, or by reading the Dot.
@@ -407,7 +438,7 @@ func (dotsSite) listMessages(ctx context.Context, a *Adapter, credential string,
 	if err := a.run(ctx, credential, script, &r); err != nil {
 		return provider.RemotePage{}, err
 	}
-	if err := dotsError(r.Error); err != nil {
+	if err := dotsReadError(r.Error); err != nil {
 		return provider.RemotePage{}, err
 	}
 	out := make([]provider.RemoteMessage, 0, len(r.Messages))
@@ -423,7 +454,7 @@ func (dotsSite) listMessages(ctx context.Context, a *Adapter, credential string,
 		out = append(out, provider.RemoteMessage{
 			ExternalID:   m.ID,
 			Role:         role,
-			Blocks:       []protocol.Block{{Type: "text", Text: m.Text}},
+			Blocks:       []protocol.Block{{Type: "text", Text: m.Text, Truncated: m.Truncated, FullChars: m.FullChars}},
 			CreateTimeMs: ms,
 			Position:     ms,
 		})
@@ -642,4 +673,29 @@ func whamWindowName(seconds int64, fallback string) string {
 	default:
 		return fallback
 	}
+}
+
+// clearUnread marks the Dot's room read as ChatGPT does when the owner opens it: POST
+// /backend-api/messaging/rooms/<room>/read {last_read_at} from the signed-in page, the room's read mark set to now.
+// Nothing is sent and the room's messages are untouched.
+func (dotsSite) clearUnread(ctx context.Context, a *Adapter, credential string, session provider.SessionRef) error {
+	var r struct {
+		Error string `json:"error"`
+	}
+	script := dotsScript(dotsOrigin+"/", map[string]any{"dot": session.ExternalID, "room": session.Ref["room"]}, `
+    const s = await __session();
+    let room = ARGS.room || "";
+    if (!room) {
+      const d = await __api(s, "/backend-api/tbo/" + encodeURIComponent(ARGS.dot));
+      room = (d && d.messaging_room_id) || "";
+    }
+    if (!room) throw new Error("no dot");
+    await __api(s, "/backend-api/messaging/rooms/" + encodeURIComponent(room) + "/read", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ last_read_at: new Date().toISOString() }) });
+    return {};
+`)
+	if err := a.run(ctx, credential, script, &r); err != nil {
+		return err
+	}
+	return dotsError(r.Error)
 }

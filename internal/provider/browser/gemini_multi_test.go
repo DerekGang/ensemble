@@ -20,6 +20,13 @@ type multiGeminiAccount struct {
 	UsageCur    float64 `json:"usageCur"`
 	UsageWeekly float64 `json:"usageWeekly"`
 	NoUsageInfo bool    `json:"noUsageInfo"`
+	// Tasks is what this account's MaZiqc answers (Gemini's raw rows), so a test can tell whose list was read.
+	Tasks []any `json:"tasks,omitempty"`
+	// Label is the account button's aria-label as a localized page writes it (default: the English
+	// "Google Account: <name> (<email>)"); NoWizEmail drops the e-mail from WIZ_global_data, so the label is all
+	// there is to tell whose page it is.
+	Label      string `json:"label,omitempty"`
+	NoWizEmail bool   `json:"noWizEmail,omitempty"`
 }
 
 // multiGeminiEnv simulates a multi-login Chrome/ego-lite browser where /u/0, /u/1, ... map to different Google
@@ -34,9 +41,13 @@ type multiGeminiEnv struct {
 	ClickTakes bool                       `json:"clickTakes"`
 	NewID      string                     `json:"newId"`
 	Record     string                     `json:"record"`
-	Answer     string                     `json:"answer"`
-	HumanCheck bool                       `json:"humanCheck"`
-	BusyLooks  int                        `json:"busyLooks"`
+	// RecentID and RecordAt describe an existing task and its matching turn while the new address is missing,
+	// mirroring geminiPage's fields so address-identity regressions can be exercised on the /u/<n> shape too.
+	RecentID   string `json:"recentId"`
+	RecordAt   int64  `json:"recordAt"`
+	Answer     string `json:"answer"`
+	HumanCheck bool   `json:"humanCheck"`
+	BusyLooks  int    `json:"busyLooks"`
 }
 
 type multiGeminiRun struct {
@@ -131,14 +142,15 @@ const makePageState = (initialHref) => {
   const withEnv = async (fn, arg) => {
     const u = new URL(st.href);
     const acct = (st.signedIn && ENV.accounts) ? ENV.accounts[String(st.acctIdx)] : null;
-    window.WIZ_global_data = (st.signedIn && acct) ? { SNlM0e: "tok-" + st.acctIdx, oPEP7c: acct.email } : {};
+    const isUsage = /\/usage\b/.test(u.pathname);
+    // noUsageInfo: the /usage page says nowhere whose it is (no WIZ e-mail, no account button).
+    window.WIZ_global_data = (st.signedIn && acct) ? (isUsage && acct.noUsageInfo ? { SNlM0e: "tok-" + st.acctIdx } : (acct.noWizEmail ? { SNlM0e: "tok-" + st.acctIdx } : { SNlM0e: "tok-" + st.acctIdx, oPEP7c: acct.email })) : {};
     Object.defineProperty(globalThis, "location", {
       configurable: true,
       get: () => ({ href: st.href, origin: u.origin, hostname: u.hostname, pathname: u.pathname, search: u.search }),
     });
     const composer = { focus() {}, get innerText() { return st.draft || "\n"; } };
     const taskButton = { getAttribute: a => a === "aria-pressed" ? String(st.mode === 40) : null };
-    const isUsage = /\/usage\b/.test(u.pathname);
     const bodyText = isUsage && acct
       ? ("Usage limits\nCurrent usage\n" + acct.usageCur + "% used\nResets at 3:00 PM\nWeekly limit\n" + acct.usageWeekly + "% used\nResets on Dec 2 at 8:00 AM\n")
       : "";
@@ -162,7 +174,7 @@ const makePageState = (initialHref) => {
           return st.turns.map(t => ({ innerText: t, querySelectorAll: q => q === S.queryText ? [{ innerText: t }] : [] }));
         }
         if (s.includes("SignOutOptions") && acct && !(isUsage && acct.noUsageInfo)) {
-          const lbl = acct.name ? ("Google Account: " + acct.name + " (" + acct.email + ")") : ("Google Account: (" + acct.email + ")");
+          const lbl = acct.label ? acct.label : acct.name ? ("Google Account: " + acct.name + " (" + acct.email + ")") : ("Google Account: (" + acct.email + ")");
           return [{ getAttribute: a => a === "aria-label" ? lbl : null }];
         }
         return [];
@@ -172,6 +184,9 @@ const makePageState = (initialHref) => {
       fetchUrls.push(String(url));
       const body = String((opts && opts.body) || "");
       let rpcId = "MaZiqc", payload = [null, null, []];
+      // Mirror geminiPage's RecordAt/RecentID fixtures: a pre-existing task with a same-text turn while the new
+      // address is still missing, so address-identity regressions are exercisable on the /u/<n> shape too.
+      const stamp = ENV.recordAt ? [Math.floor(ENV.recordAt / 1000), (ENV.recordAt % 1000) * 1000000] : [1, 0];
       if (body.includes("W8adn")) {
         rpcId = "W8adn";
         payload = [[true]];
@@ -179,7 +194,13 @@ const makePageState = (initialHref) => {
         rpcId = "hNvQHb";
         const cands = ENV.answer ? [[["rc_1", [ENV.answer]]]] : [];
         const txt = st.turns[st.turns.length - 1] || "hello";
-        payload = ENV.record ? [[[["c_x", ENV.record], null, [[txt]], cands, [1, 0]]]] : [];
+        payload = ENV.record ? [[[["c_x", ENV.record], null, [[txt]], cands, stamp]]] : [];
+      } else if (body.includes("MaZiqc") && ENV.recentId) {
+        // Address-identity fixtures simulate a specific recent same-text task; without one the MaZiqc task-list
+        // RPC falls through to the account's own tasks below (newer main behavior used by the pin tests).
+        payload = [null, null, [["c_" + ENV.recentId, "Earlier task", null, null, null, stamp]]];
+      } else if (acct && acct.tasks) {
+        payload = [null, null, acct.tasks];
       }
       const text = ")]}'\n" + JSON.stringify([["wrb.fr", rpcId, JSON.stringify(payload)]]);
       return { status: 200, ok: true, url: String(url), text: async () => text };
@@ -299,9 +320,9 @@ func TestGeminiDiscoverAccountsFindsMultipleAndStopsOnBounce(t *testing.T) {
 		out.Accounts[1] != (DiscoveredAccount{Email: "work@example.com", Name: "Ada Work", AuthUser: 1}) {
 		t.Fatalf("accounts = %+v", out.Accounts)
 	}
-	// Stopped right after /u/2 bounced to /u/0 instead of probing /u/3..7.
-	if len(r.Calls) != 3 {
-		t.Fatalf("expected 3 probes (/u/0, /u/1, /u/2 bounce), got %v", r.Calls)
+	// Stopped after /u/2 and /u/3 bounced to /u/0 (two empty slots in a row) instead of probing /u/4..7.
+	if len(r.Calls) != 4 {
+		t.Fatalf("expected 4 probes (/u/0, /u/1, /u/2 and /u/3 bounce), got %v", r.Calls)
 	}
 
 	// Via DiscoverGeminiAccounts Go API: uses dedicated pac-gemini-probe slot and normalizes results.

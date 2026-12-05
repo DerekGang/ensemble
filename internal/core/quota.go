@@ -33,10 +33,11 @@ type quotaState struct {
 	announced string
 }
 
-// observe records a 429 among err.
+// observe records a 429 among err. A read's own throttle (provider.Error.ReadLimit: ChatGPT's conversation list) is
+// not the account's quota and is not recorded: it must not hold the account's sends back.
 func (s *Space) observe(accountID string, err error) {
 	var pe *provider.Error
-	if accountID == "" || !errors.As(err, &pe) || (pe.HTTPStatus != 429 && pe.Code != provider.CodeRateLimited) {
+	if accountID == "" || !errors.As(err, &pe) || (pe.HTTPStatus != 429 && pe.Code != provider.CodeRateLimited) || pe.ReadLimit {
 		return
 	}
 	now := s.now()
@@ -261,7 +262,7 @@ func (s *Space) refreshQuota(ctx context.Context, accountID string, adapter prov
 	if accountID == "" || cred == "" {
 		return
 	}
-	qr, ok := adapter.(provider.QuotaReader)
+	qr, ok := provider.As[provider.QuotaReader](adapter, provider.CapQuota)
 	if !ok {
 		if force {
 			s.clearExhaustedQuota(accountID)

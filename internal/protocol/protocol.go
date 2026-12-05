@@ -71,6 +71,10 @@ const (
 	MethodClubLeasesList           = "club.leases.list"
 	MethodClubLeasesGrant          = "club.leases.grant"
 	MethodClubLeasesRevoke         = "club.leases.revoke"
+	MethodClubBrowserMachines      = "club.browser.machines"
+	MethodClubAccountsOpenBrowser  = "club.accounts.open_browser"
+	MethodClubActionsRead          = "club.actions.read"
+	MethodClubActionsResolve       = "club.actions.resolve"
 )
 
 // ClubMethods are the club.* methods this version answers.
@@ -78,7 +82,8 @@ var ClubMethods = []string{MethodClubInfo, MethodClubAccountsAdd, MethodClubAcco
 	MethodClubAccountsReplaceCred, MethodClubAccountsSync, MethodClubAccountsModels, MethodClubLive, MethodClubSettingsGet, MethodClubSettingsSet,
 	MethodClubImport, MethodClubLoginsGrokBotStart, MethodClubLoginsGrokBotPoll, MethodClubLoginsGrokBotCancel,
 	MethodClubOutboxDismiss, MethodClubAssistantSessionsSet, MethodClubLeasesList, MethodClubLeasesGrant, MethodClubLeasesRevoke,
-	MethodClubSessionsStart}
+	MethodClubSessionsStart, MethodClubBrowserMachines, MethodClubAccountsOpenBrowser, MethodClubActionsRead,
+	MethodClubActionsResolve}
 
 // ClubStubMethods are the club.* methods the design names that this version answers with unsupported.
 var ClubStubMethods = []string{MethodClubSessionsInterrupt, MethodClubExport,
@@ -169,6 +174,12 @@ const (
 	ReasonRateLimited = "RATE_LIMITED"
 	// ReasonLeaseNotFound is club's own: no such active follow lease (404).
 	ReasonLeaseNotFound = "LEASE_NOT_FOUND"
+	// ReasonNoPendingAction is club's own: the session currently has no pending in-page confirmation card (409).
+	ReasonNoPendingAction = "NO_PENDING_ACTION"
+	// ReasonFingerprintMismatch is club's own: the pending action card on the page changed before execution (409).
+	ReasonFingerprintMismatch = "FINGERPRINT_MISMATCH"
+	// ReasonUnsafeAction is club's own: the pending action does not pass the deterministic safe whitelist (409).
+	ReasonUnsafeAction = "UNSAFE_ACTION"
 )
 
 // CodeOf is err's protocol code, "" when it has none.
@@ -256,8 +267,16 @@ const (
 	KindTask = "task"
 )
 
+// Session run statuses (club's backward-compatible addition on Session, omitted when unknown).
+const (
+	SessionStatusRunning = "running"
+	SessionStatusWaiting = "waiting"
+	SessionStatusIdle    = "idle"
+)
+
 // Session is one conversation with an agent. AvatarURL is in the protocol; PreviewText, PreviewIsMine,
-// OnTopRankTimeMs and Quota are club's backward-compatible additions, ignored by hubs that do not know them.
+// OnTopRankTimeMs, Quota, Model, Status and PendingAction* are club's backward-compatible additions, ignored by hubs
+// that do not know them.
 type Session struct {
 	SessionKey       string `json:"sessionKey"`
 	AccountID        string `json:"accountId"`
@@ -267,14 +286,26 @@ type Session struct {
 	ParentSessionKey string `json:"parentSessionKey,omitempty"`
 	CanSend          bool   `json:"canSend"`
 	UnreadCount      int    `json:"unreadCount"`
-	RankTimeMs       int64  `json:"rankTimeMs"`
-	AvatarURL        string `json:"avatarUrl,omitempty"`
-	PreviewText      string `json:"previewText,omitempty"`
-	PreviewIsMine    bool   `json:"previewIsMine,omitempty"`
-	OnTopRankTimeMs  int64  `json:"onTopRankTimeMs,omitempty"`
-	Quota            *Quota `json:"quota,omitempty"`
+	// PlatformUnreadCount is the service's own unread count for the session (what its app shows), nil when the
+	// service keeps none or no list reported it yet; PlatformUnreadAtMs is since when it shows that (club's own
+	// additions). UnreadCount is Ensemble's own.
+	PlatformUnreadCount *int   `json:"platformUnreadCount,omitempty"`
+	PlatformUnreadAtMs  int64  `json:"platformUnreadAtMs,omitempty"`
+	RankTimeMs          int64  `json:"rankTimeMs"`
+	AvatarURL           string `json:"avatarUrl,omitempty"`
+	PreviewText         string `json:"previewText,omitempty"`
+	PreviewIsMine       bool   `json:"previewIsMine,omitempty"`
+	OnTopRankTimeMs     int64  `json:"onTopRankTimeMs,omitempty"`
+	Quota               *Quota `json:"quota,omitempty"`
 	// Model is the model last selected for this session when known (club's own addition).
 	Model string `json:"model,omitempty"`
+	// Status is the session's normalized run state when known: running, waiting (waiting for user confirmation/input),
+	// or idle (club's own addition).
+	Status string `json:"status,omitempty"`
+	// PendingActionSummary is a concise summary of a pending in-page confirmation card when known (club's own addition).
+	PendingActionSummary string `json:"pendingActionSummary,omitempty"`
+	// PendingActionFingerprint is the TOCTOU card fingerprint of the last seen pending card when known.
+	PendingActionFingerprint string `json:"pendingActionFingerprint,omitempty"`
 }
 
 // Block is one block of a message: text, tool-call {name,status,summary,input}, tool-result {name,text}, status
@@ -289,7 +320,11 @@ type Block struct {
 	Input   json.RawMessage `json:"input,omitempty"`
 	Kind    string          `json:"kind,omitempty"`
 	URL     string          `json:"url,omitempty"`
-	Raw     json.RawMessage `json:"-"`
+	// Truncated says the text is the beginning of a longer one the source could not read in full; FullChars is the
+	// whole text's length in UTF-16 code units when known.
+	Truncated bool            `json:"truncated,omitempty"`
+	FullChars int             `json:"full_chars,omitempty"`
+	Raw       json.RawMessage `json:"-"`
 }
 
 func (b *Block) UnmarshalJSON(data []byte) error {
@@ -503,12 +538,60 @@ type Quota struct {
 	Buckets    []QuotaBucket `json:"buckets,omitempty"`
 }
 
-// ClubInfo is club.info's answer.
+// ClubInfo is club.info's answer. Browser says whether a browser-driven provider is registered (and so whether
+// club.browser.machines can list computers).
 type ClubInfo struct {
 	Version         string     `json:"version"`
 	ProtocolVersion int        `json:"protocolVersion"`
 	Providers       []Provider `json:"providers"`
 	Browser         bool       `json:"browser"`
+}
+
+// BrowserMachine is a computer whose browser can run browser-driven accounts (club.browser.machines): ego lite
+// through Persona, ego-browser on this computer, or Orca's built-in browser ("orca-browser"). A browser account's
+// credential names MachineID and Backend.
+type BrowserMachine struct {
+	MachineID string `json:"machine_id"`
+	Name      string `json:"name"`
+	Backend   string `json:"backend"`
+	Online    bool   `json:"online"`
+	Ready     bool   `json:"ready"`
+}
+
+// BrowserMachinesResult is club.browser.machines' answer.
+type BrowserMachinesResult struct {
+	Machines []BrowserMachine `json:"machines"`
+}
+
+// OpenBrowserParams are club.accounts.open_browser's: AccountID brings a paired account's tab to front (finishing a
+// sign-in, 2FA or a human check); without it, Provider and Credential (never stored) open the provider's sign-in
+// page in that browser before pairing.
+type OpenBrowserParams struct {
+	AccountID  string `json:"account_id,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Credential string `json:"credential,omitempty"`
+}
+
+// OpenBrowserResult is club.accounts.open_browser's answer.
+type OpenBrowserResult struct {
+	Opened bool `json:"opened"`
+}
+
+// ResolveActionParams are club.actions.resolve's: Decision is "allow" or "deny"; CardFingerprint is the card
+// club.actions.read showed, re-checked against the live page right before the click.
+type ResolveActionParams struct {
+	SessionKey      string `json:"session_key"`
+	Decision        string `json:"decision"`
+	CardFingerprint string `json:"card_fingerprint"`
+}
+
+// ResolveActionResult is club.actions.resolve's answer.
+type ResolveActionResult struct {
+	Resolved           bool   `json:"resolved"`
+	Decision           string `json:"decision"`
+	CardFingerprint    string `json:"cardFingerprint"`
+	CurrentFingerprint string `json:"currentFingerprint,omitempty"`
+	Settled            bool   `json:"settled"`
 }
 
 // AddAccountParams are club.accounts.add's. Credential goes in and never comes back out.

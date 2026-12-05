@@ -204,8 +204,10 @@ func TestBindReposFlow(t *testing.T) {
 
 func TestRepoToolsAreGated(t *testing.T) {
 	h, club, fd, id := startDuet(t)
-	if !strings.Contains(string(pac.Manifest), `"club_agent_*"`) {
-		t.Fatal("the manifest no longer confirms every club write on the phone")
+	for _, w := range []string{toolSend, toolStart, toolInterrupt, toolRepoAuthorize, toolRepoBind} {
+		if !strings.Contains(string(pac.Manifest), `"`+w+`"`) {
+			t.Fatalf("the manifest no longer confirms %s on the phone", w)
+		}
 	}
 	var reads, writes wire.ConnectorTools
 	_ = h.Call("connector.tools.list", wire.ConnectorParams{Contribution: Connector}, &reads)
@@ -217,7 +219,7 @@ func TestRepoToolsAreGated(t *testing.T) {
 		t.Fatalf("reads %v writes %v", reads, writes)
 	}
 	for _, w := range writes.Tools {
-		if !strings.HasPrefix(w.Name, "club_agent_") {
+		if !strings.HasPrefix(w.Name, "club_agent_") && !strings.HasPrefix(w.Name, "club_drive_") {
 			t.Errorf("write %s is not under confirm_always", w.Name)
 		}
 	}

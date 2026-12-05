@@ -70,7 +70,7 @@ func siteOf(l lang, p string) siteFacts {
 	switch p {
 	case "gemini_tasks":
 		return siteFacts{"Google", "gemini.google.com", l.t("「我不是机器人」验证", "the \"I'm not a robot\" check")}
-	case "dots":
+	case "dots", "chatgpt_work", "chatgpt_chat":
 		return siteFacts{"ChatGPT", "chatgpt.com", l.t("「确认你是真人」验证", "the \"Verify you are human\" check")}
 	case "claude_duet":
 		return siteFacts{"Claude", "claude.ai", l.t("「确认你是真人」验证", "the \"Verify you are human\" check")}
@@ -151,6 +151,20 @@ func problemOf(l lang, code string, w place) (problem, bool) {
 		p.Do = l.t("到对方网站复制一个新的密钥，把这个账号移除后重新添加。", "Copy a new key from the service, then remove this account and add it again.")
 		if pairing {
 			p.Do = l.t("请检查后重新填写，再点"+recheck+"。", "Check it, enter it again and tap "+recheck+".")
+		}
+	case code == protocol.ReasonAccountMismatch:
+		// The credential still works, but for another remote account than the one paired (another Google account
+		// signed in in that browser, a key of someone else's account): nothing is read or sent until it is fixed.
+		p.NeedsUser, p.Recheck = true, w.Browser
+		p.Short = l.t("登录的是另一个账号", "signed in as another account")
+		p.What = l.t(label+" 的凭据现在登录的是另一个账号，需要重新登录或重新配对。",
+			label+"'s credential is now signed in as another account; sign in again or pair it again.")
+		if w.Browser {
+			p.Do = l.t("请到"+machine+"上，在 "+browserFirst+"里打开 "+site.host+"，用配对时的那个账号重新登录，再点"+recheck+"；要改用现在这个账号，就把这个账号移除后重新配对。",
+				"Go to "+machine+", open "+site.host+" in "+browserFirst+" and sign in with the account it was paired as, then tap "+recheck+"; to use the account signed in now, remove this account and pair it again.")
+		} else {
+			p.Do = l.t("请用原来的账号重新登录；要改用另一个账号，就把这个账号移除后重新添加。",
+				"Sign in again with the original account; to use another account, remove this one and add it again.")
 		}
 	case code == provider.CodeBrowserBusy && w.Browser:
 		p.Recheck = true
@@ -237,6 +251,16 @@ func problemOf(l lang, code string, w place) (problem, bool) {
 			label+" could not switch to the requested model (it may not be offered on this account, or the page did not select it), so nothing was sent and no fallback model was used.")
 		p.Do = l.t("请打开账号页点「刷新可用模型」确认可用模型名，再重试。",
 			"Open the account page, tap Refresh models to check the available names, and try again.")
+	case code == provider.CodeNoPendingAction:
+		p.Short = l.t("没有待确认卡片", "no pending action")
+		p.What = l.t(label+" 这个会话页面上当前没有待确认的操作卡片（可能已被处理或已消失）。",
+			"There is no active confirmation card on this "+label+" session page (it may already have been handled).")
+		p.Do = l.t("请先读取会话最新状态确认进展。", "Read the session's latest messages to check its progress.")
+	case code == provider.CodeFingerprintMismatch:
+		p.Short = l.t("确认卡片已变化", "confirmation card changed")
+		p.What = l.t(label+" 页面上的待确认卡片在执行前发生了变化，为防止误操作已自动中止点击。",
+			"The pending confirmation card on "+label+" changed before clicking, so execution was aborted to prevent a mis-click.")
+		p.Do = l.t("请重新探测当前待确认卡片并核对最新命令后再操作。", "Inspect the current pending card again and verify the latest command before retrying.")
 	case code == provider.CodeNotFound:
 		p.Short = l.t("找不到", "not found")
 		p.What = l.t(label+" 上找不到要找的内容（可能已删除，或这个账号下还没有）。", label+" has nothing at that address (deleted, or not made yet).")
@@ -285,7 +309,8 @@ func providerCode(code string) bool {
 	switch code {
 	case provider.CodeAuthFailed, provider.CodeRateLimited, provider.CodeNotFound, provider.CodeUnavailable,
 		provider.CodeBadResponse, provider.CodeNetworkError, provider.CodeBrowserBusy, provider.CodeUpstreamError,
-		provider.CodeRequestFailed, provider.CodeHumanCheck, provider.CodeModelUnavailable:
+		provider.CodeRequestFailed, provider.CodeHumanCheck, provider.CodeModelUnavailable,
+		provider.CodeNoPendingAction, provider.CodeFingerprintMismatch, protocol.ReasonAccountMismatch:
 		return true
 	}
 	return false

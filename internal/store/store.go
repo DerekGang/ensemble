@@ -47,6 +47,7 @@ type Account struct {
 // AccountPatch changes the fields that are set.
 type AccountPatch struct {
 	Status           *string
+	PreservePaused   bool // Leave a paused account's status alone when applying Status.
 	DisplayName      *string
 	NameSource       *string
 	LastSyncedAt     *int64
@@ -81,6 +82,14 @@ type Session struct {
 	PreviewText      string
 	PreviewIsMine    bool
 	UpdatedAt        int64
+	// PlatformUnread is the service's own unread count for the session (what its app shows: a badge, a dot, a
+	// count), as the service's list last reported it; PlatformUnreadKnown says a list ever reported it (a service
+	// that keeps no unread state, or one no list read yet, leaves it false) and PlatformUnreadAt is when it was read
+	// (Unix ms). UnreadCount is Ensemble's own unread count, which these never change by themselves: core's unread
+	// sync decides, by the space's unread sync mode, whether one side's read clears the other.
+	PlatformUnread      int
+	PlatformUnreadKnown bool
+	PlatformUnreadAt    int64
 }
 
 // Message is one stored message.
@@ -105,6 +114,42 @@ func firstSeen(estimate, now int64) int64 {
 		return estimate
 	}
 	return now
+}
+
+// anyTruncated says some block's text is flagged truncated (protocol.Block.Truncated).
+func anyTruncated(blocks []protocol.Block) bool {
+	for _, b := range blocks {
+		if b.Truncated {
+			return true
+		}
+	}
+	return false
+}
+
+// keepStored says the stored blocks must not be replaced by the incoming ones: the incoming text is flagged
+// truncated and the stored text is at least as long and not itself truncated (or longer still when it is). Only a
+// flagged incoming text keeps the stored one, so an upstream edit that shortens a message is still applied.
+func keepStored(stored, incoming []protocol.Block) bool {
+	if !anyTruncated(incoming) || len(stored) == 0 {
+		return false
+	}
+	have, got := len16(BlocksText(stored)), len16(BlocksText(incoming))
+	if anyTruncated(stored) {
+		return have > got
+	}
+	return have >= got
+}
+
+// len16 is s's length in UTF-16 code units, as protocol.Block.FullChars counts it.
+func len16(s string) int {
+	n := 0
+	for _, r := range s {
+		n++
+		if r >= 0x10000 {
+			n++
+		}
+	}
+	return n
 }
 
 // Text is the message's searchable text (search_text).
@@ -215,7 +260,8 @@ type Store interface {
 	RemoveAccount(ctx context.Context, accountID string, deleteData bool, now int64) error
 
 	// UpsertSessions writes the sessions an account lists; it returns how many were new or changed. A new session
-	// starts read, so a backfill does not light up as unread.
+	// starts read, so a backfill does not light up as unread. A session listed without PlatformUnreadKnown keeps the
+	// service's unread state it had.
 	UpsertSessions(ctx context.Context, sessions []Session, now int64) (int, error)
 	// UpsertMessages writes one page of a session's messages and refreshes the session's rank, preview and unread
 	// count; it returns how many were new or changed. A message without a time keeps the time it was first seen.
@@ -231,6 +277,13 @@ type Store interface {
 	// Messages is the page of limit messages before the cursor (nil: the newest), oldest first.
 	Messages(ctx context.Context, sessionKey string, limit int, before *Cursor) (page []Message, hasMore bool, err error)
 	MarkRead(ctx context.Context, sessionKey string, now int64) error
+	// MarkReadThrough marks read the session's messages up to through (Unix ms) only: its read time becomes at
+	// least through and its unread count is counted again, so a reply newer than through stays unread. changed says
+	// the unread count went down.
+	MarkReadThrough(ctx context.Context, sessionKey string, through, now int64) (changed bool, err error)
+	// SetPlatformUnread records the service's own unread count for the session as read at `at` (a clear that the
+	// service accepted); the session is not found when it does not exist.
+	SetPlatformUnread(ctx context.Context, sessionKey string, unread int, at int64) error
 	// Counts are an account's sessions and messages, removed or not.
 	Counts(ctx context.Context, accountID string) (Counts, error)
 	// CountUserMessagesSince returns how many user messages or confirmed sends this account has since `since` (Unix ms),

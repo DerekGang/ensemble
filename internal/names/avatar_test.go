@@ -25,7 +25,6 @@ var productHosts = map[string][]string{
 	"muse":         {"muse.ai"},                              // browser.SiteMuse: https://muse.ai/
 	"cue":          {"manus.im"},                             // cue.Origin https://api.manus.ai, task_url https://manus.im/app/…
 	"groq":         {"groq.com"},                             // groq.Origin https://api.groq.com
-	"dots":         {"images.ctfassets.net"},                 // the dot chatgpt.com/features/dots shows, chatgpt.com's image CDN
 	"gemini_tasks": {"gemini.google.com", "www.gstatic.com"}, // browser.SiteGeminiTasks; Google's product branding
 }
 
@@ -107,33 +106,54 @@ func imageQuery(q string) bool {
 	return true
 }
 
-// Claude Duet and ChatGPT dots are products of their own, not Claude nor ChatGPT: Duet's icon is the App Store
-// artwork of its own app (com.anthropic.aibo) whole on its margin, dots' the dot chatgpt.com's dots page shows,
-// padded on a ground so the white cloud does not vanish on a light page. Neither is ever the maker's site icon.
-func TestDuetAndDotsAreTheirOwn(t *testing.T) {
+// Claude Duet keeps its own App Store artwork (never claude.ai's site icon), while ChatGPT entries (dots, chatgpt_work,
+// chatgpt_chat) ship bundled ChatGPT favicon mark tiles served offline by ref and as PNG data URLs via ProductAvatar,
+// with custom own pictures still taking precedence.
+func TestDuetAndChatGPTIcons(t *testing.T) {
 	duet, err := url.Parse(Icon("claude_duet"))
 	if err != nil || duet.Hostname() != "is1-ssl.mzstatic.com" || !strings.HasSuffix(duet.Path, "/180x180ib.png") {
 		t.Errorf("Claude Duet's icon is not its own app's whole artwork: %s", Icon("claude_duet"))
 	}
-	dots, err := url.Parse(Icon("dots"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := dots.Query()
-	if dots.Hostname() != "images.ctfassets.net" || q.Get("fit") != "pad" || q.Get("bg") == "" ||
-		q.Get("w") != q.Get("h") || q.Get("fm") != "png" {
-		t.Errorf("ChatGPT dots' icon is not its own dot, padded on a ground: %s", Icon("dots"))
-	}
-	for _, p := range []string{"claude_duet", "dots"} {
-		u, err := url.Parse(Icon(p))
-		if err != nil {
-			t.Fatal(err)
+	for _, maker := range []string{"claude.ai", "claude.com", "anthropic.com"} {
+		if h := strings.ToLower(duet.Hostname()); h == maker || strings.HasSuffix(h, "."+maker) {
+			t.Errorf("claude_duet: icon %s is its maker's", Icon("claude_duet"))
 		}
-		for _, maker := range []string{"claude.ai", "claude.com", "anthropic.com", "chatgpt.com", "openai.com"} {
-			if h := strings.ToLower(u.Hostname()); h == maker || strings.HasSuffix(h, "."+maker) {
-				t.Errorf("%s: icon %s is its maker's", p, Icon(p))
+	}
+	for _, p := range []string{"dots", "chatgpt_work", "chatgpt_chat"} {
+		if Icon(p) != "" {
+			t.Errorf("%s should use a bundled favicon tile, not remote URL %q", p, Icon(p))
+		}
+		for _, lang := range []string{"zh-Hans", "en"} {
+			got := Avatar(lang, p, "")
+			wantRef := "tile/" + p
+			if got.Own != "" || got.Icon != "" || got.Ref != wantRef || got.Text == "" {
+				t.Errorf("%s (%s) without own picture = %+v, want Ref %q", p, lang, got, wantRef)
+			}
+			custom := Avatar(lang, p, "https://cdn.example.com/puppy.png")
+			if custom.Own != "https://cdn.example.com/puppy.png" {
+				t.Errorf("%s (%s) dropped custom picture: %+v", p, lang, custom)
 			}
 		}
+		pa := ProductAvatar(p)
+		rawB64, ok := strings.CutPrefix(pa, "data:image/png;base64,")
+		if !ok || DataType(pa) != "png" {
+			t.Fatalf("ProductAvatar(%s) is not a valid PNG data URL: %.48q", p, pa)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			t.Fatalf("ProductAvatar(%s) base64: %v", p, err)
+		}
+		tileBytes, ok := Tile("tile/" + p)
+		if !ok || !bytes.Equal(decoded, tileBytes) {
+			t.Fatalf("ProductAvatar(%s) bytes do not match tile/%s", p, p)
+		}
+	}
+	// Work and Chat carry distinct corner-badge PNG bytes from plain Dots and from each other.
+	dotsPNG, _ := Tile("tile/dots")
+	workPNG, _ := Tile("tile/chatgpt_work")
+	chatPNG, _ := Tile("tile/chatgpt_chat")
+	if bytes.Equal(workPNG, chatPNG) || bytes.Equal(workPNG, dotsPNG) || bytes.Equal(chatPNG, dotsPNG) {
+		t.Errorf("ChatGPT tiles should distinguish dots, chatgpt_work and chatgpt_chat")
 	}
 }
 
@@ -185,8 +205,22 @@ func TestMuseRelayShowsItsLetters(t *testing.T) {
 	}
 }
 
-// No file in the repository is a picture except the generated tiles tiles.json lists (letter tiles and Grok Bot's
-// MIT-licensed lobehub/lobe-icons grokbot.svg mark tile): no other image file or embedded image data URL is committed.
+// pictureRuleDocsExempt reports whether a tracked image path is an intentional
+// documentation screenshot under docs/assets/, the one directory exempted from
+// TestNoPictureButTheTiles besides the generated tiles (which the caller maps
+// separately). The exemption is deliberately narrow: images anywhere else in
+// the tree still fail the rule (#82). docs/assets/ holds the README's
+// screenshots (#79): documentation only, never packaged or embedded in the
+// program.
+func pictureRuleDocsExempt(path string) bool {
+	return strings.HasPrefix(filepath.ToSlash(path), "docs/assets/")
+}
+
+// No file in the repository is a picture except (a) the generated tiles tiles.json lists (letter tiles and Grok
+// Bot's MIT-licensed lobehub/lobe-icons grokbot.svg mark tile) and (b) the intentional README/documentation
+// screenshots under docs/assets/ (added with the standalone Web Hub docs in #79; the base exemption landed in #83):
+// no other image file or embedded image data URL is committed. The exemption is limited to that documentation
+// directory; product/avatar imagery outside the generated tiles and docs/assets is still rejected (#82).
 func TestNoPictureButTheTiles(t *testing.T) {
 	out, err := exec.Command("git", "-C", "../..", "ls-files", "-z").Output()
 	if err != nil {
@@ -211,6 +245,9 @@ func TestNoPictureButTheTiles(t *testing.T) {
 		ext := strings.ToLower(filepath.Ext(f))
 		switch ext {
 		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".icns", ".bmp":
+			if pictureRuleDocsExempt(f) {
+				continue // intentional README screenshots; see the rule comment above (#82, base exemption in #83)
+			}
 			t.Errorf("%s is a picture", f)
 			continue
 		}
@@ -225,6 +262,33 @@ func TestNoPictureButTheTiles(t *testing.T) {
 		if i := bytes.Index(data, []byte("data:image/")); i >= 0 && bytes.Contains(data[i:min(len(data), i+40)], []byte(";base64,")) &&
 			bytes.Contains(data[i:min(len(data), i+400)], []byte("iVBOR")) {
 			t.Errorf("%s embeds a picture", f)
+		}
+	}
+}
+
+// TestPictureRuleDocsExempt pins the narrow docs/assets exemption boundary so
+// the #82 fix cannot silently widen into a blanket image allowance.
+func TestPictureRuleDocsExempt(t *testing.T) {
+	exempt := []string{
+		"docs/assets/standalone-hub-en.png",
+		"docs/assets/standalone-fleet-gates.png",
+		"docs/assets/sub/diagram.jpg",
+	}
+	for _, p := range exempt {
+		if !pictureRuleDocsExempt(p) {
+			t.Errorf("expected %q to be exempt", p)
+		}
+	}
+	notExempt := []string{
+		"docs/other.png",  // docs/ but not docs/assets/
+		"docs/assets.png", // same prefix segment, not a directory
+		"internal/names/tiles/x.png",
+		"web/public/logo.svg",
+		"assets/shot.png",
+	}
+	for _, p := range notExempt {
+		if pictureRuleDocsExempt(p) {
+			t.Errorf("expected %q to remain rejected by the picture rule", p)
 		}
 	}
 }

@@ -173,17 +173,16 @@ func (s *Space) ReplaceCredential(ctx context.Context, p protocol.ReplaceCredent
 		return protocol.Account{}, err
 	}
 	st, empty := protocol.AccountActive, ""
-	if a.Status == protocol.AccountPaused {
-		st = protocol.AccountPaused
-	}
-	if err := s.store.UpdateAccount(ctx, a.AccountID, store.AccountPatch{Status: &st, LastError: &empty}, s.now()); err != nil {
+	patch := store.AccountPatch{Status: &st, PreservePaused: true, LastError: &empty}
+	if err := s.store.UpdateAccount(ctx, a.AccountID, patch, s.now()); err != nil {
 		return protocol.Account{}, err
 	}
-	if st != protocol.AccountPaused {
+	s.notify(nil)
+	updated, err := s.Account(ctx, a.AccountID)
+	if err == nil && updated.Status != protocol.AccountPaused {
 		s.background(func(ctx context.Context) { s.sync(ctx, a.AccountID, "") })
 	}
-	s.notify(nil)
-	return s.Account(ctx, a.AccountID)
+	return updated, err
 }
 
 type liveEntry struct {
@@ -201,8 +200,8 @@ func (s *Space) Live(ctx context.Context, p protocol.SessionParams) (protocol.Li
 		return protocol.LiveState{}, err
 	}
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
-	ts, hasTS := adapter.(provider.TurnStater)
-	ls, hasLS := adapter.(provider.LiveStater)
+	ts, hasTS := provider.As[provider.TurnStater](adapter, provider.CapTurnState)
+	ls, hasLS := provider.As[provider.LiveStater](adapter, provider.CapLiveState)
 	if !hasTS && !hasLS {
 		return protocol.LiveState{}, nil
 	}
@@ -283,7 +282,7 @@ func (s *Space) deviceLogin() (provider.DeviceLogin, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, ok := adapter.(provider.DeviceLogin)
+	d, ok := provider.As[provider.DeviceLogin](adapter, provider.CapDeviceLogin)
 	if !ok {
 		return nil, protocol.Unsupported("grok_bot has no sign-in in this build").Because(protocol.ReasonProviderUnavailable)
 	}
@@ -528,7 +527,7 @@ func callWithRefresh[T any](ctx context.Context, s *Space, accountID string, ada
 	if err != nil && provider.CodeOf(err) == provider.CodeAuthFailed {
 		st := protocol.AccountError
 		code := provider.CodeAuthFailed
-		_ = s.store.UpdateAccount(ctx, accountID, store.AccountPatch{Status: &st, LastError: &code}, s.now())
+		_ = s.store.UpdateAccount(ctx, accountID, store.AccountPatch{Status: &st, PreservePaused: true, LastError: &code}, s.now())
 	}
 	return res, err
 }
@@ -569,7 +568,7 @@ func (s *Space) StartSession(ctx context.Context, p protocol.StartSessionParams)
 	if err != nil {
 		return protocol.Session{}, err
 	}
-	sc, ok := adapter.(provider.SessionCreator)
+	sc, ok := provider.As[provider.SessionCreator](adapter, provider.CapStart)
 	if !ok || !provider.CanStart(adapter) {
 		return protocol.Session{}, protocol.Unsupported("club.sessions.start: provider does not support starting sessions").
 			Because(protocol.ReasonProviderUnavailable)
@@ -578,7 +577,7 @@ func (s *Space) StartSession(ctx context.Context, p protocol.StartSessionParams)
 	if effectiveModel == "" {
 		effectiveModel = s.AccountDefaultModel(ctx, acct.AccountID)
 	}
-	scOpts, hasOpts := adapter.(provider.SessionCreatorWithOptions)
+	scOpts, hasOpts := provider.As[provider.SessionCreatorWithOptions](adapter, provider.CapStartOptions)
 	if effectiveModel != "" && (!hasOpts || !provider.SupportsModels(adapter)) {
 		return protocol.Session{}, protocol.Unsupported("this provider does not support selecting a model").
 			Because(provider.CodeModelUnavailable)
@@ -659,7 +658,7 @@ func (s *Space) InterruptSession(ctx context.Context, p protocol.SessionParams) 
 	if err != nil {
 		return err
 	}
-	intr, ok := adapter.(provider.Interrupter)
+	intr, ok := provider.As[provider.Interrupter](adapter, provider.CapInterrupt)
 	if !ok {
 		return protocol.Unsupported("club.sessions.interrupt: provider does not support interrupting sessions").
 			Because(protocol.ReasonProviderUnavailable)
@@ -695,7 +694,7 @@ func (s *Space) SupportsTools(ctx context.Context, accountID string) bool {
 	if err != nil {
 		return false
 	}
-	_, ok := adapter.(provider.ToolCaller)
+	_, ok := provider.As[provider.ToolCaller](adapter, provider.CapTools)
 	return ok
 }
 
@@ -716,7 +715,7 @@ func (s *Space) CallTools(ctx context.Context, accountID string, turns []provide
 	if err != nil {
 		return provider.ToolStepResult{}, false, err
 	}
-	tc, ok := adapter.(provider.ToolCaller)
+	tc, ok := provider.As[provider.ToolCaller](adapter, provider.CapTools)
 	if !ok {
 		return provider.ToolStepResult{}, false, nil
 	}
