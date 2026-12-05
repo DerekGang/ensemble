@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -308,6 +309,53 @@ func TestGeminiComputerRunScriptIgnoresStalePendingMarker(t *testing.T) {
 	}
 	if r.Value["conversation"] != second {
 		t.Fatalf("conversation = %v, want fresh %s (value=%+v)", r.Value["conversation"], second, r.Value)
+	}
+}
+
+// A pending marker older than the TTL is ignored even when its command text matches the first turn: a stale marker
+// must never adopt an unrelated conversation (#75 review P2).
+func TestGeminiComputerRunScriptIgnoresExpiredPendingMarker(t *testing.T) {
+	const first = "comp_first_run_1234"
+	const second = "comp_second_run_5678"
+	// 2026-11-20T00:00:00Z — days before the harness clock (2026-11-27), well past PENDING_TTL_MS.
+	oldAt := int64(1795132800000)
+	storage := map[string]string{
+		geminiComputerKey + ".pending": `{"at":` + strconv.FormatInt(oldAt, 10) + `,"text":"cd /work && make build"}`,
+	}
+	r := runGeminiScript(t, geminiComputerRunScript("cd /work && make build"), geminiPage{
+		Href:        "https://gemini.google.com/app/" + first,
+		Storage:     storage,
+		Turns:       []string{"cd /work && make build"},
+		ClickTakes:  true,
+		AnswerLooks: 2,
+		NewID:       second,
+	})
+	if r.Value["conversation"] != second {
+		t.Fatalf("expired marker adopted: conversation = %v, want fresh %s (value=%+v)", r.Value["conversation"], second, r.Value)
+	}
+	if _, stillPending := r.Storage[geminiComputerKey+".pending"]; stillPending {
+		t.Fatalf("expired pending marker should be cleared: %+v", r.Storage)
+	}
+}
+
+// A short first turn that happens to be a substring of the long command must not match via the old bidirectional
+// includes(); only equality, a command-prefixed rendered turn, or a long shared prefix may adopt (#75 review P2).
+func TestGeminiComputerRunScriptRejectsShortSubstringPendingMatch(t *testing.T) {
+	const first = "comp_first_run_1234"
+	const second = "comp_second_run_5678"
+	storage := map[string]string{
+		geminiComputerKey + ".pending": `{"at":1795737600000,"text":"cd /work && make build && run tests with the full suite now"}`,
+	}
+	r := runGeminiScript(t, geminiComputerRunScript("cd /work && make build && run tests with the full suite now"), geminiPage{
+		Href:        "https://gemini.google.com/app/" + first,
+		Storage:     storage,
+		Turns:       []string{"make"},
+		ClickTakes:  true,
+		AnswerLooks: 2,
+		NewID:       second,
+	})
+	if r.Value["conversation"] == first {
+		t.Fatalf("short substring turn adopted the pending conversation: value=%+v", r.Value)
 	}
 }
 

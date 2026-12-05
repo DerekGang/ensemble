@@ -321,6 +321,9 @@ func geminiComputerRunScriptFor(target geminiAccountTarget, text string) string 
 const ARGS0 = %s;
 const COMP_KEY = %q, LEGACY_COMP_KEY = %q, SEL = %q, SEND = %q, STOP = %q, QUERY = %q, QUERY_TEXT = %q, TASK_MODE = %q;
 const PENDING_KEY = COMP_KEY + ".pending";
+// A pending marker only bridges the immediately following run (the tab still showing the late-arriving address).
+// Older markers are ignored so a stale command can never adopt an unrelated conversation (#75 review P2).
+const PENDING_TTL_MS = 30 * 60 * 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const T0 = Date.now();
 const left = () => Math.max(0, ARGS0.budgetMs - (Date.now() - T0));
@@ -341,7 +344,13 @@ const firstTurnText = async () => page.evaluate(([qs, qt]) => {
 }, [QUERY, QUERY_TEXT]).catch(() => "");
 const pendingMatches = (markerText, pageText) => {
   const a = norm(markerText), b = norm(pageText);
-  return !!a && !!b && (b === a || b.includes(a) || a.includes(b));
+  if (!a || !b) return false;
+  if (b === a) return true;
+  // The rendered first turn may carry trailing UI text after the command.
+  if (b.startsWith(a)) return true;
+  // Or the page may truncate a long command; accept only a long shared prefix so a short first turn cannot
+  // match as a substring of the command (the old bidirectional includes() did).
+  return b.length >= 32 && a.startsWith(b);
 };
 const onGemini = async () => /^https:\/\/gemini\.google\.com\//.test(String(await Promise.resolve().then(() => page.url()).catch(() => "")));
 const busy = () => page.evaluate((stop) => !!document.querySelector(stop), STOP).catch(() => false);
@@ -383,9 +392,13 @@ const here = String(await Promise.resolve().then(() => page.url()).catch(() => "
 if (!target) {
   const hereID = pathConvID(here);
   const pending = hereID ? await readPending() : null;
-  if (hereID && pending && pending.text && pendingMatches(pending.text, await firstTurnText())) {
+  const freshEnough = pending && typeof pending.at === "number" && (Date.now() - pending.at) <= PENDING_TTL_MS;
+  if (hereID && pending && freshEnough && pending.text && pendingMatches(pending.text, await firstTurnText())) {
     target = hereID;
     await page.evaluate(([k, v]) => { try { localStorage.setItem(k, v); } catch (e) {} }, [COMP_KEY, hereID]).catch(() => {});
+    await clearPending();
+  } else if (pending && !freshEnough) {
+    // Expired marker: drop it so it cannot influence a later run.
     await clearPending();
   }
 }
@@ -575,6 +588,9 @@ const turn = found.turn || "";
 let answer = found.answer || "";
 if (isNew && conv && conv !== kept) {
   await page.evaluate(([k, v]) => { try { localStorage.setItem(k, v); } catch (e) {} }, [COMP_KEY, conv]).catch(() => {});
+  // A successful address-bound start supersedes any earlier pending marker (P2: markers are cleared on adoption
+  // and on a later successful fresh run, not left to expire).
+  await clearPending();
 }
 // A fresh run whose address never resolved still sent its command; remember the command next to COMP_KEY so the
 // next run can adopt the conversation the tab is already showing once its first turn matches (#75 review).
