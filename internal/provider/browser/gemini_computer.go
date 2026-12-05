@@ -335,13 +335,13 @@ const readPending = () => page.evaluate(([pk]) => {
 const writePending = marker => page.evaluate(([pk, v]) => { try { localStorage.setItem(pk, JSON.stringify(v)); } catch (e) {} }, [PENDING_KEY, marker]).catch(() => {});
 const clearPending = () => page.evaluate(([pk]) => { try { localStorage.removeItem(pk); } catch (e) {} }, [PENDING_KEY]).catch(() => {});
 // First turn text currently rendered in the conversation at the address (used to match a pending start).
-const firstTurnText = async () => page.evaluate(([qs, qt]) => {
+const firstTurnText = async () => norm(await page.evaluate(([qs, qt]) => {
   const blocks = [...document.querySelectorAll(qs)];
   if (!blocks.length) return "";
   const first = blocks[0];
   const lines = [...first.querySelectorAll(qt)].map(l => l.innerText || "");
-  return norm(lines.length ? lines.join("\n") : (first.innerText || ""));
-}, [QUERY, QUERY_TEXT]).catch(() => "");
+  return lines.length ? lines.join("\n") : (first.innerText || "");
+}, [QUERY, QUERY_TEXT]).catch(() => ""));
 const pendingMatches = (markerText, pageText) => {
   const a = norm(markerText), b = norm(pageText);
   if (!a || !b) return false;
@@ -586,8 +586,10 @@ const found = await page.evaluate(async (want) => {
 const conv = found.conv || kept || (isNew ? "" : target);
 const turn = found.turn || "";
 let answer = found.answer || "";
-if (isNew && conv && conv !== kept) {
-  await page.evaluate(([k, v]) => { try { localStorage.setItem(k, v); } catch (e) {} }, [COMP_KEY, conv]).catch(() => {});
+if (isNew && conv) {
+  if (conv !== kept) {
+    await page.evaluate(([k, v]) => { try { localStorage.setItem(k, v); } catch (e) {} }, [COMP_KEY, conv]).catch(() => {});
+  }
   // A successful address-bound start supersedes any earlier pending marker (P2: markers are cleared on adoption
   // and on a later successful fresh run, not left to expire).
   await clearPending();

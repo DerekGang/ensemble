@@ -288,12 +288,12 @@ func TestGeminiComputerRunScriptAdoptsPendingConversationAfterLateAddress(t *tes
 }
 
 // When the pending marker's command does not match the first turn on the current address, the marker is not
-// adopted: the run follows the normal fresh-conversation path and binds its own new id.
+// adopted: the run follows the normal fresh-conversation path, binds its own new id, and clears the superseded marker.
 func TestGeminiComputerRunScriptIgnoresStalePendingMarker(t *testing.T) {
 	const first = "comp_first_run_1234"
 	const second = "comp_second_run_5678"
 	storage := map[string]string{
-		geminiComputerKey + ".pending": `{"at":1795681464152,"text":"cd /work && make build"}`,
+		geminiComputerKey + ".pending": `{"at":1795737600000,"text":"cd /work && make build"}`,
 	}
 	r := runGeminiScript(t, geminiComputerRunScript("ls /work/out"), geminiPage{
 		Href:        "https://gemini.google.com/app/" + first,
@@ -303,12 +303,15 @@ func TestGeminiComputerRunScriptIgnoresStalePendingMarker(t *testing.T) {
 		AnswerLooks: 2,
 		NewID:       second,
 	})
-	// No adoption: the mismatched marker is ignored and the fresh run resolves its own new address.
+	// No adoption: the mismatched marker is ignored, the fresh run resolves its own new address, and the marker is cleared.
 	if r.Storage[geminiComputerKey] == first {
 		t.Fatalf("stale marker was adopted: COMP_KEY=%q", r.Storage[geminiComputerKey])
 	}
 	if r.Value["conversation"] != second {
 		t.Fatalf("conversation = %v, want fresh %s (value=%+v)", r.Value["conversation"], second, r.Value)
+	}
+	if _, stillPending := r.Storage[geminiComputerKey+".pending"]; stillPending {
+		t.Fatalf("superseded pending marker should be cleared after fresh bind: %+v", r.Storage)
 	}
 }
 
