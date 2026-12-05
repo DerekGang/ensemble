@@ -195,8 +195,10 @@ const makePageState = (initialHref) => {
         const cands = ENV.answer ? [[["rc_1", [ENV.answer]]]] : [];
         const txt = st.turns[st.turns.length - 1] || "hello";
         payload = ENV.record ? [[[["c_x", ENV.record], null, [[txt]], cands, stamp]]] : [];
-      } else if (body.includes("MaZiqc")) {
-        payload = [null, null, ENV.recentId ? [["c_" + ENV.recentId, "Earlier task", null, null, null, stamp]] : []];
+      } else if (body.includes("MaZiqc") && ENV.recentId) {
+        // Address-identity fixtures simulate a specific recent same-text task; without one the MaZiqc task-list
+        // RPC falls through to the account's own tasks below (newer main behavior used by the pin tests).
+        payload = [null, null, [["c_" + ENV.recentId, "Earlier task", null, null, null, stamp]]];
       } else if (acct && acct.tasks) {
         payload = [null, null, acct.tasks];
       }
