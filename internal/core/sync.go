@@ -802,10 +802,11 @@ func firstSeenEstimate(x store.Session, fresh bool, activity int64, approx bool)
 // gives no time (Muse's main chat, a site read from its links: nothing else tells when they change, so they are read
 // at every sync, as when they were listed at the time of the read), sessions whose activity moved since the session
 // was last read (or new ones), sessions with a message or send in the last 30 minutes (a bot's profile time does not
-// move when it posts), the three read least recently, then the other timeless ones. Within each group the ones read
-// least recently go first, and a session stays due until it is read, so sessions take turns when more are due than
-// one sync reads (twenty side chats dated "今天" are always due). activity is the time each session's list row gave
-// (by external id), which counts even when it is too coarse to rank by; listed are the sessions the list named.
+// move when it posts), then other sessions among the three read least recently (which have reserved slots), then the
+// other timeless ones. Within each group the ones read least recently go first, and a session stays due until it is
+// read, so sessions take turns when more are due than one sync reads (twenty side chats dated "今天" are always due).
+// activity is the time each session's list row gave (by external id), which counts even when it is too coarse to rank
+// by; listed are the sessions the list named.
 func (s *Space) sessionsDue(ctx context.Context, acct store.Account, before, sessions []store.Session, activity map[string]int64, listed map[string]bool) ([]store.Session, error) {
 	known := map[string]bool{}
 	for _, x := range before {
@@ -847,14 +848,23 @@ func (s *Space) sessionsDue(ctx context.Context, acct store.Account, before, ses
 	})
 	s.mu.Unlock()
 	rotating = rotating[:min(len(rotating), rotatePerSync)]
+	reserved := make(map[string]bool, len(rotating))
+	for _, x := range rotating {
+		reserved[x.SessionKey] = true
+	}
 	share := min(len(untimed), sessionsPerSync/2)
 	var out []store.Session
 	seen := map[string]bool{}
 	for _, x := range slices.Concat(untimed[:share], changed, hot, rotating, untimed[share:]) {
-		if !seen[x.SessionKey] && len(out) < sessionsPerSync {
-			seen[x.SessionKey] = true
-			out = append(out, x)
+		if seen[x.SessionKey] {
+			continue
 		}
+		if !reserved[x.SessionKey] && len(out)+len(reserved) >= sessionsPerSync {
+			continue
+		}
+		delete(reserved, x.SessionKey)
+		seen[x.SessionKey] = true
+		out = append(out, x)
 	}
 	return out, nil
 }
