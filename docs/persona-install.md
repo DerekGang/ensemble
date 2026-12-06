@@ -25,6 +25,18 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.41 adds
+
+- **Remote MCP probe diagnostics and repo-tool guidance (#105 / #103).** Adds structured `probe_reason` and
+  `probed_url` diagnostics when browser probing cannot verify remote MCP connectors, an idle-tab `newPage`
+  fallback for `ego-lite` and backends without `newPage`, Gemini `/apps` alongside `/customize/connectors`
+  probing, and `club_agent_repos_list` guidance directing non-Claude providers to remote MCP tools.
+- **Reverse MCP gateway GitHub repository proxy (#106 / #104).** Adds fail-closed per-account repository
+  allowlists (`mcp_account_repos`, `personal-agent-club mcp-repos list|grant|revoke`, `mcp-pair -repo`), three
+  read-only GET-only GitHub tools (`ensemble_gh_repo_tree`, `ensemble_gh_file_read`, `ensemble_gh_issue_pr_read`)
+  pinned to `https://api.github.com` with opt-in `-github-ro-token-file`, and the L2 owner-approved write
+  proposal queue (`ensemble_gh_propose`, `club_mcp_gh_list`, and `club_mcp_gh_resolve` in `confirm_always`).
+
 ## What 0.7.40 adds
 
 - **Reverse MCP gateway (`personal-agent-club mcp-gateway`, `mcp-pair`).** A separate sidecar process, run beside
