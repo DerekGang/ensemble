@@ -25,6 +25,18 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.45 adds
+
+- **Gemini Account Linking iframe, two-hop CSP relay, client retention, and ChatGPT resume fixes (#113).**
+  Fixes `page.evaluate` serialization of `__boxChecked` inside `mcpPairPrelude` (enforced with
+  `new Function` isolation in the Node harness), completes Google Account Linking'''s cross-origin
+  `myaccount.google.com/u/.../accountlinking/usage/notice` iframe via subtree snapshot scrolling and
+  strict consent matching, allows `https://gemini.google.com` in `authorizeCSP` `form-action` for
+  Google OAuth redirector hosts whose `302` callback relays a second hop to Gemini in Chromium,
+  extends DCR `orphanAfter` reclamation to 7 days while retaining 500-client capacity eviction, and
+  matches aria-only `Continue connecting` / `继续连接应用` buttons while surfacing `unknown client`
+  responses as `stale_client`.
+
 ## What 0.7.44 adds
 
 - **Live Gemini DCR & real-page Gemini / ChatGPT reverse MCP auto-pairing (#112 / #111).**
