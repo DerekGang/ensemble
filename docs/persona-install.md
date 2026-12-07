@@ -25,6 +25,17 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.42 adds
+
+- **Self-service reverse MCP gateway management, browser auto-pairing, and Claude `/plugins` support (#108 / #107).**
+  Adds schema 5 `mcp_gateway_meta` live heartbeat/URL/read-only token metadata, `PairedAccounts`, and atomic
+  `RevokeAccountTokens` / `CancelPair` in `internal/mcpgw` (started by `mcp-gateway`), the in-Ensemble
+  「反向 MCP 网关」 page (linked from home, 账号, and each account page) for pairing status, one-time pairing
+  codes, disconnect, and per-account or global GitHub repository allowlist grants/revokes (each behind
+  confirmations), background single-account and global browser auto-pairing with strict issuer-origin checks
+  (Claude `/plugins` & `/customize/connectors`, Gemini e-mail pinned, ChatGPT `/plugins`), Claude `/plugins`
+  and `/plugins/yours` connector probe recognition, and the read-only `club_mcp_gateway_status` tool.
+
 ## What 0.7.41 adds
 
 - **Remote MCP probe diagnostics and repo-tool guidance (#105 / #103).** Adds structured `probe_reason` and
