@@ -25,6 +25,21 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.43 adds
+
+- **One-click reverse MCP pairing inside every account page and at the top of the gateway page (#110 / #109).**
+  Replaces the bare gateway push link in `accountView` with a live `accountGatewaySection` showing real-time
+  connection state, inline automatic pairing job progress (`RefreshAfter = 5` while queued or running, with
+  manual connector settings links and steps when stopped), a confirmed non-submitting **一键自动配对 /
+  One-click auto pair** (**重新一键自动配对 / Auto pair again** once paired) button for browser-pairable
+  accounts (Claude, Gemini, ChatGPT) that starts in the background and redraws the account page in place,
+  a confirmed non-submitting **生成配对码（手动配对） / Generate pairing code (manual)** button for manual-only
+  services (`grok_bot`, `cue`), an honest explanation for unsupported services (`muse`, `groq`, `muse2api`,
+  `echo`), and graceful degradation when the gateway is not started or offline. Reorders `gwAccountSections`
+  to put **一键自动配对** right below the tier selector and above **生成配对码**, moves `gwAutoPairSection`
+  right below gateway status and above the accounts list on `mcpGatewayView`, and adds live online/paired/one-tap
+  summary rows to the `HomeUI` and `AccountsUI` gateway entries without duplicating section titles or content.
+
 ## What 0.7.42 adds
 
 - **Self-service reverse MCP gateway management, browser auto-pairing, and Claude `/plugins` support (#108 / #107).**
