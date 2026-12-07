@@ -25,6 +25,19 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.44 adds
+
+- **Live Gemini DCR & real-page Gemini / ChatGPT reverse MCP auto-pairing (#112 / #111).**
+  Adds exact Google redirect hosts `oauth-redirect-sandbox.googleusercontent.com` and
+  `oauth-redirect-test.googleusercontent.com` to `DefaultRedirectHosts`, raises `maxRedirectURIs`
+  from 5 to 10 so Google Gemini'''s 6-URI DCR payload is accepted, and logs structured
+  secret-free rejection warnings in `internal/mcpgw`. Updates connector probing and
+  automated pairing for Chinese Gemini `/customize/connectors` (`关联应用` / `创建自定义应用`,
+  Consent modal checkbox + `Connect`/`关联`, zero-sized hidden button skip) and ChatGPT
+  `/plugins` (`Add`/`添加` menu → `添加自定义 MCP 服务器`, inert element skip, Radix trust
+  checkbox, `创建为插件`, delayed `继续连接到 <Name>` modal, and existing sidebar plugin reuse),
+  and maps `chatgpt_work` / `chatgpt_chat` siblings to `Ensemble Work` / `Ensemble Chat`.
+
 ## What 0.7.43 adds
 
 - **One-click reverse MCP pairing inside every account page and at the top of the gateway page (#110 / #109).**
