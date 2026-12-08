@@ -25,6 +25,15 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.48 adds
+
+- **ChatGPT Work and Deep Research starts on today's chatgpt.com (#117).** The bare home page draws no 聊天 / 工作
+  switch, so a new conversation reopens `/?model=auto` (Deep Research `?hints=research`) when none shows within 3 s.
+  Deep Research is chosen from the composer's new "+" overlay (plain buttons, matched by
+  `data-plugin-impression-id` or the start of their text, clicked with a real pointer); a row clicked without a
+  visible mark is sent and noted `tool_verified=false`. The sidebar's hidden menus, always mounted, are no longer
+  taken for the model picker's or the "+" menu's.
+
 ## What 0.7.47 adds
 
 - **ChatGPT chat / work: no more 429 storms, 6 Pro, Deep Research and Work-mode starts fixed (#116).** One login's
