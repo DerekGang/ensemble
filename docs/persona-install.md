@@ -25,6 +25,17 @@ shasum -a 256 -c personal-agent-club-<version>.tar.gz.sha256   # or: sha256sum -
 To hold the program to the hub's own checks without a hub (manifest and package as at install, handshake, error
 codes, every page drawable), run `scripts/persona-test.sh` with a `personad` on `PATH` (or `PERSONAD=/path/to/personad`).
 
+## What 0.7.47 adds
+
+- **ChatGPT chat / work: no more 429 storms, 6 Pro, Deep Research and Work-mode starts fixed (#116).** One login's
+  background conversation reads are paced across its entries (4 at once, then one every 15 s) and each throttle in a
+  row doubles their cooldown (2 up to 30 minutes); a sync round logs one `session sync deferred` line instead of one
+  429 line per session. A start resolves its model from the last model list (no throttled model-list read), and a
+  throttled one is `RATE_LIMITED`, not `UPSTREAM_ERROR`. Chat models the address does not select (6 Pro) are picked
+  from the model picker; Deep Research is selected as the composer's 深度研究 tool. The 聊天 / 工作 switch is waited
+  for and clicked with a real pointer. `TASK_MODE_UNAVAILABLE` and `MODEL_UNAVAILABLE` are explained for the account's
+  own provider (ChatGPT Work is no longer told about Gemini), and failed starts log their cause.
+
 ## What 0.7.46 adds
 
 - **The reverse MCP gateway's pairing window, closed by default, and one-click Tailscale Funnel.** Like Bluetooth
